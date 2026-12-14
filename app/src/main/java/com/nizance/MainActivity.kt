@@ -11,10 +11,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            NizanceTheme {
-                val vm: VM = viewModel()
-                App(vm)
-            }
+            val vm: VM = viewModel()
+            NizanceTheme(vm) { App(vm) }
         }
     }
 }

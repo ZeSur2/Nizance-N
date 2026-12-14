@@ -8,7 +8,11 @@ import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -113,6 +117,41 @@ class VM(app: Application) : AndroidViewModel(app) {
     /** The last note you opened/edited — powers the "back to last note" icon. */
     var lastNoteId by mutableLongStateOf(prefs.getLong("last", -1L))
         private set
+
+    // ---- look & feel (persisted) ----
+    var themeIdx by mutableIntStateOf(prefs.getInt("theme", 0))
+        private set
+    var accentIdx by mutableIntStateOf(prefs.getInt("accent", 0))
+        private set
+    var serifTitles by mutableStateOf(prefs.getBoolean("serif", true))
+        private set
+    var glass by mutableFloatStateOf(prefs.getFloat("glass", .8f))
+        private set
+    var corner by mutableIntStateOf(prefs.getInt("corner", 1))
+        private set
+
+    fun setLook(theme: Int = themeIdx, accent: Int = accentIdx, serif: Boolean = serifTitles, glass: Float = this.glass, corner: Int = this.corner) {
+        themeIdx = theme; accentIdx = accent; serifTitles = serif; this.glass = glass; this.corner = corner
+        prefs.edit().putInt("theme", theme).putInt("accent", accent).putBoolean("serif", serif)
+            .putFloat("glass", glass).putInt("corner", corner).apply()
+    }
+
+    // ---- State Desk memory ----
+    var deskFolder by mutableLongStateOf(prefs.getLong("deskF", -1L))
+        private set
+    var deskShow by mutableStateOf(prefs.getBoolean("deskShow", false))
+        private set
+    var deskTag by mutableStateOf(prefs.getString("deskTag", null))
+        private set
+
+    fun setDesk(folder: Long = deskFolder, show: Boolean = deskShow, tag: String? = deskTag) {
+        deskFolder = folder; deskShow = show; deskTag = tag
+        prefs.edit().putLong("deskF", folder).putBoolean("deskShow", show).putString("deskTag", tag).apply()
+    }
+
+    // ---- Menu: which topic sections are expanded ----
+    val openSections = mutableStateListOf<Long>()
+    fun toggleSection(id: Long) { if (!openSections.remove(id)) openSections.add(id) }
 
     init {
         if (!prefs.getBoolean("seeded", false)) {

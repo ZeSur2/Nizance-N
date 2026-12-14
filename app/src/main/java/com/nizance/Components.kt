@@ -1,6 +1,16 @@
 package com.nizance
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -45,6 +55,17 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+/** Springy press feedback — makes every tap feel physical and instant (no double-tap delay). */
+@Composable
+fun Modifier.bounceClick(onClick: () -> Unit): Modifier {
+    var pressed by remember { mutableStateOf(false) }
+    val sc by animateFloatAsState(if (pressed) .955f else 1f, spring(dampingRatio = .55f, stiffness = 700f), label = "press")
+    val cb by rememberUpdatedState(onClick)
+    return this.graphicsLayer { scaleX = sc; scaleY = sc }.pointerInput(Unit) {
+        detectTapGestures(onPress = { pressed = true; tryAwaitRelease(); pressed = false }, onTap = { cb() })
+    }
+}
+
 private val dateFmt = SimpleDateFormat("d MMM", Locale.getDefault())
 fun fmt(ms: Long): String = dateFmt.format(Date(ms))
 
@@ -53,10 +74,9 @@ fun Pill(text: String, selected: Boolean, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(50)
     Box(
-        Modifier.clip(shape)
+        Modifier.bounceClick(onClick).clip(shape)
             .background(if (selected) cs.primary.copy(alpha = .20f) else cs.surface.copy(alpha = .7f))
             .border(1.dp, if (selected) cs.primary.copy(alpha = .6f) else cs.outline.copy(alpha = .3f), shape)
-            .clickable(onClick = onClick)
             .padding(horizontal = 14.dp, vertical = 8.dp)
     ) {
         Text(text, color = if (selected) cs.primary else cs.onSurface, fontSize = 14.sp, maxLines = 1)
@@ -150,20 +170,19 @@ private fun preview(n: Note): String =
 fun NoteCard(n: Note, mode: String, big: Boolean, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val tint = NoteTints[n.colorIdx.coerceIn(0, NoteTints.lastIndex)]
-    val base = if (n.colorIdx == 0) cs.surface.copy(alpha = .8f) else tint.copy(alpha = .17f).compositeOver(cs.surface)
-    val shape = RoundedCornerShape(20.dp)
+    val base = if (n.colorIdx == 0) cs.surface.copy(alpha = LocalLook.current.glass) else tint.copy(alpha = .17f).compositeOver(cs.surface)
+    val shape = RoundedCornerShape(LocalLook.current.radius)
     val imgs = n.imageList
     val compact = mode == "COMPACT"
     val tiles = mode == "TILES" && !big
     Column(
-        Modifier.fillMaxWidth()
+        Modifier.fillMaxWidth().bounceClick(onClick)
             .then(if (tiles) Modifier.height(190.dp) else Modifier)
             .clip(shape).background(base)
             .border(1.dp, (if (n.colorIdx == 0) cs.outline else tint).copy(alpha = .28f), shape)
-            .clickable(onClick = onClick)
     ) {
         if (imgs.isNotEmpty() && !compact) {
-            val h = if (big) 230.dp else if (tiles) 100.dp else if (mode == "LIST") 110.dp else 130.dp
+            val h = if (big) 150.dp else if (tiles) 100.dp else if (mode == "LIST") 110.dp else 130.dp
             Collage(imgs, n.photoMode, 4, Modifier.fillMaxWidth().height(h).padding(6.dp))
         }
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -179,16 +198,16 @@ fun NoteCard(n: Note, mode: String, big: Boolean, onClick: () -> Unit) {
             }
             if (n.title.isNotBlank()) {
                 Text(
-                    n.title, fontFamily = Serif, fontWeight = FontWeight.Medium, color = cs.onSurface,
-                    fontSize = if (big) 24.sp else if (compact) 14.sp else 17.sp,
-                    maxLines = if (big) 3 else if (tiles) 1 else 2, overflow = TextOverflow.Ellipsis
+                    n.title, fontFamily = titleFont(), fontWeight = FontWeight.Medium, color = cs.onSurface,
+                    fontSize = if (big) 20.sp else if (compact) 14.sp else 17.sp,
+                    maxLines = if (big) 2 else if (tiles) 1 else 2, overflow = TextOverflow.Ellipsis
                 )
             }
             val pv = preview(n)
             if (pv.isNotBlank() && !compact && !(tiles && imgs.isNotEmpty())) {
                 Text(
                     pv, color = cs.onSurfaceVariant, fontSize = 13.sp,
-                    maxLines = if (big) 9 else if (tiles) 4 else 6, overflow = TextOverflow.Ellipsis
+                    maxLines = if (big) 3 else if (tiles) 4 else 6, overflow = TextOverflow.Ellipsis
                 )
             }
             if (!compact) Text(fmt(n.updated), fontSize = 11.sp, color = cs.onSurfaceVariant.copy(alpha = .7f))
@@ -217,6 +236,26 @@ fun NoteGrid(notes: List<Note>, mode: String, onOpen: (Note) -> Unit) {
             span = { if (it.pinned && cols == 2) StaggeredGridItemSpan.FullLine else StaggeredGridItemSpan.SingleLane }
         ) { n ->
             NoteCard(n, mode, n.pinned && cols == 2) { onOpen(n) }
+        }
+    }
+}
+
+fun colsFor(mode: String) = when (mode) { "LIST" -> 1; "COMPACT" -> 3; else -> 2 }
+
+/** Non-lazy mosaic for use inside expanding sections. Pinned notes first, full width. */
+@Composable
+fun NoteFlow(notes: List<Note>, mode: String, onOpen: (Note) -> Unit) {
+    val cols = colsFor(mode)
+    val big = if (cols == 2) notes.filter { it.pinned } else emptyList()
+    val rest = notes.filter { it !in big }
+    Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        big.forEach { n -> NoteCard(n, mode, true) { onOpen(n) } }
+        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            repeat(cols) { c ->
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    rest.filterIndexed { i, _ -> i % cols == c }.forEach { n -> NoteCard(n, mode, false) { onOpen(n) } }
+                }
+            }
         }
     }
 }

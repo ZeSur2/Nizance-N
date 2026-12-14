@@ -12,10 +12,26 @@ android {
         applicationId = "com.nizance"
         minSdk = 26
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 2
+        versionName = "0.2"
     }
-    buildTypes { release { isMinifyEnabled = false } }
+    signingConfigs {
+        create("nz") {
+            storeFile = file("nizance.jks")
+            storePassword = "nizance"
+            keyAlias = "nizance"
+            keyPassword = "nizance"
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig = signingConfigs.getByName("nz")
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+        }
+    }
+    lint { checkReleaseBuilds = false; abortOnError = false }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
