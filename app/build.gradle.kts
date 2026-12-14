@@ -12,8 +12,8 @@ android {
         applicationId = "com.nizance"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "0.3"
     }
     signingConfigs {
         create("nz") {
@@ -53,4 +53,5 @@ dependencies {
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
     implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("androidx.profileinstaller:profileinstaller:1.3.1")
 }

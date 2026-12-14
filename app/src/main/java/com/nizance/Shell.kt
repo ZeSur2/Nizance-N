@@ -43,6 +43,10 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
+import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -142,13 +146,20 @@ fun App(vm: VM) {
         if (page == 1) c.hide(WindowInsetsCompat.Type.statusBars()) else c.show(WindowInsetsCompat.Type.statusBars())
     }
 
+    val deskSubF = folders.firstOrNull { it.id == vm.deskSub && it.parentId == deskFolder?.id }
+    val target = if (page == 1) (deskSubF?.id ?: deskFolder?.id) else null
+
     fun openNote(n: Note) {
-        val f = n.folderId
-        if (f != null && f != vm.deskFolder) vm.setDesk(folder = f, tag = null)
+        val f = folders.firstOrNull { it.id == n.folderId }
+        if (f != null) {
+            val topic = f.parentId ?: f.id
+            val sub = if (f.parentId != null) f.id else -1L
+            if (topic != vm.deskFolder || sub != vm.deskSub) vm.setDesk(folder = topic, sub = sub, tag = null)
+        }
         editor = EditorReq(n.id, n.folderId, false, n.isList)
     }
-    fun newNote(list: Boolean) { editor = EditorReq(0L, if (page == 1) deskFolder?.id else null, false, list) }
-    fun quickNote() { editor = EditorReq(0L, if (page == 1) deskFolder?.id else null, true, false) }
+    fun newNote(list: Boolean) { editor = EditorReq(0L, target, false, list) }
+    fun quickNote() { editor = EditorReq(0L, target, true, false) }
     fun openLast() { notes.firstOrNull { it.id == vm.lastNoteId }?.let { openNote(it) } }
     fun go(i: Int) { scope.launch { pager.animateScrollToPage(i) } }
 
@@ -169,16 +180,15 @@ fun App(vm: VM) {
                 Box(
                     Modifier.fillMaxSize().graphicsLayer {
                         val o = abs((pager.currentPage - p) + pager.currentPageOffsetFraction).coerceIn(0f, 1f)
-                        alpha = 1f - o * .4f
-                        scaleX = 1f - o * .05f
-                        scaleY = 1f - o * .05f
+                        scaleX = 1f - o * .04f
+                        scaleY = 1f - o * .04f
                     }
                 ) {
                     when (p) {
                         0 -> MenuPane(
                             vm, folders, notes, notes.any { it.id == vm.lastNoteId },
                             onLast = { openLast() }, onMore = { more = true },
-                            onNote = { openNote(it) }, onDesk = { f -> vm.setDesk(folder = f.id, tag = null); go(1) }
+                            onNote = { openNote(it) }, onDesk = { f -> vm.setDesk(folder = f.parentId ?: f.id, sub = if (f.parentId != null) f.id else -1L, tag = null); go(1) }
                         )
                         1 -> DeskPane(vm, folders, notes, deskFolder) { openNote(it) }
                         else -> StylePane(vm)
@@ -197,8 +207,8 @@ fun App(vm: VM) {
             Fab(
                 Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 18.dp, bottom = 74.dp),
                 onTap = { plus = true },
-                onDouble = { plus = false; quickNote() },
-                onSwipe = { plus = false; openLast() }
+                onSwipeUp = { plus = false; quickNote() },
+                onSwipeLeft = { plus = false; openLast() }
             ) {
                 DropdownMenu(expanded = plus, onDismissRequest = { plus = false }) {
                     DropdownMenuItem(
@@ -209,6 +219,12 @@ fun App(vm: VM) {
                         text = { Text("New checklist") }, leadingIcon = { Icon(Icons.Filled.CheckBox, null) },
                         onClick = { plus = false; newNote(true) }
                     )
+                    if (page == 1 && deskFolder != null && deskSubF == null) {
+                        DropdownMenuItem(
+                            text = { Text("New folder") }, leadingIcon = { Icon(Icons.Filled.Add, null) },
+                            onClick = { plus = false; dlg = FolderDlg(null, deskFolder.id) }
+                        )
+                    }
                 }
             }
 
@@ -223,14 +239,13 @@ fun App(vm: VM) {
     if (more) {
         MoreSheet(
             folders, notes, vm, onDismiss = { more = false },
-            onNew = { k -> dlg = FolderDlg(null, k) }, onEdit = { f -> dlg = FolderDlg(f, f.kind) }
+            onNew = { p -> dlg = FolderDlg(null, p) }, onEdit = { f -> dlg = FolderDlg(f, f.parentId) }
         )
     }
     dlg?.let { d ->
-        FolderDialog(d, { dlg = null }) { name, emoji ->
+        FolderDialog(d, { dlg = null }) { name ->
             val f = d.folder
-            if (f == null) vm.addFolder(name, emoji, d.kind)
-            else vm.updateFolder(f.copy(name = name, emoji = emoji.ifBlank { f.emoji }))
+            if (f == null) vm.addFolder(name, d.parent) else vm.updateFolder(f.copy(name = name))
             dlg = null
         }
     }
@@ -262,38 +277,45 @@ fun BottomBar(sel: Int, onSel: (Int) -> Unit) {
 }
 
 @Composable
-fun Fab(modifier: Modifier, onTap: () -> Unit, onDouble: () -> Unit, onSwipe: () -> Unit, menu: @Composable () -> Unit) {
+fun Fab(modifier: Modifier, onTap: () -> Unit, onSwipeUp: () -> Unit, onSwipeLeft: () -> Unit, menu: @Composable () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val scope = rememberCoroutineScope()
-    val off = remember { Animatable(0f) }
+    val offX = remember { Animatable(0f) }
+    val offY = remember { Animatable(0f) }
     val tap by rememberUpdatedState(onTap)
-    val dbl by rememberUpdatedState(onDouble)
-    val swp by rememberUpdatedState(onSwipe)
-    val last = remember { LongArray(1) }
+    val up by rememberUpdatedState(onSwipeUp)
+    val left by rememberUpdatedState(onSwipeLeft)
     val thresh = with(LocalDensity.current) { 40.dp.toPx() }
     Box(modifier) {
         Box(
-            Modifier.offset { IntOffset(off.value.roundToInt(), 0) }.size(54.dp)
+            Modifier.offset { IntOffset(offX.value.roundToInt(), offY.value.roundToInt()) }.size(54.dp)
                 .shadow(8.dp, CircleShape).clip(CircleShape).background(cs.primary)
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         awaitFirstDown()
                         var dx = 0f
+                        var dy = 0f
                         do {
                             val ev = awaitPointerEvent()
-                            dx += ev.changes[0].positionChange().x
-                            if (dx < 0f) { val t = maxOf(dx, -110f); scope.launch { off.snapTo(t) } }
+                            val pc = ev.changes[0].positionChange()
+                            dx += pc.x
+                            dy += pc.y
+                            val vertical = abs(dy) > abs(dx)
+                            val tx = if (!vertical && dx < 0f) maxOf(dx, -110f) else 0f
+                            val ty = if (vertical && dy < 0f) maxOf(dy, -110f) else 0f
+                            scope.launch { offX.snapTo(tx); offY.snapTo(ty) }
                         } while (ev.changes.any { it.pressed })
-                        scope.launch { off.animateTo(0f, spring(dampingRatio = .55f, stiffness = 450f)) }
-                        if (dx < -thresh) swp()
-                        else if (abs(dx) < thresh / 2) {
-                            val now = System.currentTimeMillis()
-                            if (now - last[0] < 320) { last[0] = 0L; dbl() } else { last[0] = now; tap() }
+                        scope.launch {
+                            launch { offX.animateTo(0f, spring(dampingRatio = .55f, stiffness = 450f)) }
+                            offY.animateTo(0f, spring(dampingRatio = .55f, stiffness = 450f))
                         }
+                        if (abs(dy) > abs(dx) && dy < -thresh) up()
+                        else if (abs(dx) >= abs(dy) && dx < -thresh) left()
+                        else if (abs(dx) < thresh / 2 && abs(dy) < thresh / 2) tap()
                     }
                 },
             contentAlignment = Alignment.Center
-        ) { Icon(Icons.Filled.Add, "New note", tint = cs.onPrimary, modifier = Modifier.size(28.dp)) }
+        ) { Icon(Icons.Filled.Add, "New note (swipe up = quick note, swipe left = last note)", tint = cs.onPrimary, modifier = Modifier.size(28.dp)) }
         menu()
     }
 }
@@ -314,6 +336,7 @@ fun MenuPane(
     LaunchedEffect(searching) { if (searching) fr.requestFocus() }
     BackHandler(enabled = searching) { searching = false; query = "" }
     val q = query.trim()
+    val topics = folders.filter { it.parentId == null }
 
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Row(Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -352,11 +375,13 @@ fun MenuPane(
                 view == 1 -> NoteGrid(notes.filter { it.folderId == null }, "MOSAIC", onNote)
                 view == 2 -> NoteGrid(notes, "MOSAIC", onNote)
                 else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 150.dp)) {
-                    if (folders.isEmpty()) {
+                    if (topics.isEmpty()) {
                         item { Box(Modifier.fillMaxWidth().padding(32.dp)) { Text("No topics yet. Open ⋮ and add one.", color = cs.onSurfaceVariant) } }
                     }
-                    items(folders, key = { it.id }) { f ->
+                    items(topics, key = { it.id }) { f ->
                         val list = notes.filter { it.folderId == f.id }
+                        val kids = folders.filter { it.parentId == f.id }
+                        val total = list.size + kids.sumOf { k -> notes.count { it.folderId == k.id } }
                         val open = vm.openSections.contains(f.id)
                         val rot by animateFloatAsState(if (open) 180f else 0f, spring(dampingRatio = .8f, stiffness = 500f), label = "rot")
                         Column {
@@ -367,15 +392,39 @@ fun MenuPane(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(f.name.uppercase(), fontSize = 16.sp, fontWeight = FontWeight.Medium, letterSpacing = .6.sp, color = cs.onBackground)
-                                if (list.isNotEmpty()) Text("  (" + list.size + ")", fontSize = 16.sp, color = cs.onSurfaceVariant)
+                                if (total > 0) Text("  (" + total + ")", fontSize = 16.sp, color = cs.onSurfaceVariant)
                                 Spacer(Modifier.weight(1f))
                                 Icon(Icons.Filled.KeyboardArrowDown, null, tint = cs.onSurfaceVariant, modifier = Modifier.rotate(rot))
                             }
                             AnimatedVisibility(
                                 visible = open,
-                                enter = expandVertically(spring(dampingRatio = .85f, stiffness = 450f)) + fadeIn(tween(200)),
-                                exit = shrinkVertically(spring(dampingRatio = .9f, stiffness = 500f)) + fadeOut(tween(120))
-                            ) { NoteFlow(list, f.grid, onNote) }
+                                enter = expandVertically(tween(240)) + fadeIn(tween(180)),
+                                exit = shrinkVertically(tween(200)) + fadeOut(tween(120))
+                            ) {
+                                Column {
+                                    kids.forEach { k ->
+                                        val kl = notes.filter { it.folderId == k.id }
+                                        val ko = vm.openSections.contains(k.id)
+                                        Row(
+                                            Modifier.fillMaxWidth()
+                                                .combinedClickable(onClick = { vm.toggleSection(k.id) }, onLongClick = { onDesk(k) })
+                                                .padding(start = 36.dp, end = 20.dp, top = 12.dp, bottom = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(k.name, fontSize = 15.sp, color = cs.onBackground)
+                                            if (kl.isNotEmpty()) Text("  (" + kl.size + ")", fontSize = 15.sp, color = cs.onSurfaceVariant)
+                                            Spacer(Modifier.weight(1f))
+                                            Icon(Icons.Filled.KeyboardArrowDown, null, tint = cs.onSurfaceVariant, modifier = Modifier.rotate(if (ko) 180f else 0f))
+                                        }
+                                        AnimatedVisibility(
+                                            visible = ko,
+                                            enter = expandVertically(tween(220)) + fadeIn(tween(160)),
+                                            exit = shrinkVertically(tween(180)) + fadeOut(tween(100))
+                                        ) { NoteFlow(kl, k.grid, onNote) }
+                                    }
+                                    NoteFlow(list, f.grid, onNote)
+                                }
+                            }
                         }
                     }
                 }
@@ -390,6 +439,7 @@ fun MenuPane(
 @Composable
 fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNote: (Note) -> Unit) {
     val cs = MaterialTheme.colorScheme
+    val look = LocalLook.current
     var pick by remember { mutableStateOf(false) }
     var opt by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxSize().statusBarsPadding()) {
@@ -403,11 +453,11 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                     Icon(Icons.Filled.ArrowDropDown, null)
                 }
                 DropdownMenu(expanded = pick, onDismissRequest = { pick = false }) {
-                    folders.forEach { t ->
+                    folders.filter { it.parentId == null }.forEach { t ->
                         DropdownMenuItem(
                             text = { Text(t.name) },
                             leadingIcon = if (t.id == f?.id) ({ Icon(Icons.Filled.Check, null) }) else null,
-                            onClick = { vm.setDesk(folder = t.id, tag = null); pick = false }
+                            onClick = { vm.setDesk(folder = t.id, sub = -1L, tag = null); pick = false }
                         )
                     }
                 }
@@ -425,16 +475,20 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
         if (f == null) {
             Empty("No topics yet.\nAdd one from Menu → ⋮.")
         } else {
-            val mine = notes.filter { it.folderId == f.id }
+            val kids = folders.filter { it.parentId == f.id }
+            val sub = kids.firstOrNull { it.id == vm.deskSub }
+            val box = sub ?: f
+            val ids = listOf(f.id) + kids.map { it.id }
+            val showNotes = sub != null || vm.deskShow
+            val mine = notes.filter { it.folderId == box.id }
             val tags = mine.map { it.shortTitle.trim() }.filter { it.isNotEmpty() }.distinct()
             val tag = vm.deskTag?.takeIf { tags.contains(it) }
-            val showNotes = vm.deskShow || tag != null
-            val last = notes.firstOrNull { it.id == vm.lastNoteId && it.folderId == f.id }
+            val shown = if (tag != null) mine.filter { it.shortTitle.trim() == tag } else mine
+            val last = notes.firstOrNull { it.id == vm.lastNoteId && ids.contains(it.folderId ?: -1L) }
             if (last != null) {
                 Row(
                     Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth()
-                        .clip(RoundedCornerShape(LocalLook.current.radius))
-                        .background(cs.surface.copy(alpha = LocalLook.current.glass))
+                        .clip(RoundedCornerShape(look.radius)).background(cs.surface.copy(alpha = look.glass))
                         .bounceClick { onNote(last) }.padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -446,37 +500,38 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                     )
                 }
             }
-            if (!showNotes) {
-                if (tags.isEmpty()) {
-                    Empty("Nothing tagged here yet.\nOptions → Show notes.")
+            if (sub != null) {
+                Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Pill("‹  " + sub.name, false) { vm.setDesk(sub = -1L, tag = null) } }
+            }
+            if (showNotes && tags.isNotEmpty()) {
+                LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    item { Pill("All", tag == null) { vm.setDesk(tag = null) } }
+                    items(tags) { t -> Pill(t, tag == t) { vm.setDesk(tag = t) } }
+                }
+            }
+            val tiles = if (sub == null) kids else emptyList()
+            val cols = colsFor(box.grid)
+            Box(Modifier.weight(1f)) {
+                if (tiles.isEmpty() && (!showNotes || shown.isEmpty())) {
+                    Empty(if (showNotes) "Nothing here yet.\nSwipe up on + to jot something down." else "No folders in this topic yet.\nOptions → Show notes.")
                 } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Fixed(2),
+                    LazyVerticalStaggeredGrid(
+                        columns = StaggeredGridCells.Fixed(cols),
+                        modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 150.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalItemSpacing = 10.dp,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        items(tags) { t ->
-                            TagTile(t, mine.count { it.shortTitle.trim() == t }) { vm.setDesk(tag = t) }
+                        items(tiles, key = { "f" + it.id }) { k ->
+                            TagTile(k.name, notes.count { it.folderId == k.id }) { vm.setDesk(sub = k.id, tag = null) }
+                        }
+                        if (showNotes) {
+                            items(
+                                shown, key = { it.id },
+                                span = { if (it.pinned && cols == 2) StaggeredGridItemSpan.FullLine else StaggeredGridItemSpan.SingleLane }
+                            ) { n -> NoteCard(n, box.grid, n.pinned && cols == 2) { onNote(n) } }
                         }
                     }
-                }
-            } else {
-                if (vm.deskShow && tags.isNotEmpty()) {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        item { Pill("All", tag == null) { vm.setDesk(tag = null) } }
-                        items(tags) { t -> Pill(t, tag == t) { vm.setDesk(tag = t) } }
-                    }
-                } else if (tag != null) {
-                    Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Pill("‹  " + tag, false) { vm.setDesk(tag = null) } }
-                }
-                val shown = if (tag != null) mine.filter { it.shortTitle.trim() == tag } else mine
-                Box(Modifier.weight(1f)) {
-                    if (shown.isEmpty()) Empty("Nothing here yet.\nDouble-tap + to jot something down.")
-                    else NoteGrid(shown, f.grid, onNote)
                 }
             }
         }
@@ -560,6 +615,6 @@ fun StylePane(vm: VM) {
         Label("Card glass")
         Slider(value = vm.glass, onValueChange = { vm.setLook(glass = it) }, valueRange = .35f..1f)
 
-        Text("Nizance 0.2", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
+        Text("Nizance 0.3", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
     }
 }

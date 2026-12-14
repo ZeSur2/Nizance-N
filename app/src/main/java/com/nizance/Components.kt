@@ -124,10 +124,11 @@ private fun plan(n: Int, mode: Int): List<Int> {
 }
 
 @Composable
-private fun Pic(p: String, m: Modifier, extra: Int) {
+private fun Pic(p: String, m: Modifier, extra: Int, useThumb: Boolean) {
+    val src = remember(p, useThumb) { if (useThumb) thumbOf(p) else p }
     Box(m.background(MaterialTheme.colorScheme.surfaceVariant)) {
         AsyncImage(
-            model = File(p), contentDescription = null,
+            model = File(src), contentDescription = null,
             contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()
         )
         if (extra > 0) {
@@ -140,7 +141,10 @@ private fun Pic(p: String, m: Modifier, extra: Int) {
 
 /** Give it a fixed height from the caller. mode: 0 auto, 1 grid, 2 strip, 3 hero. */
 @Composable
-fun Collage(paths: List<String>, mode: Int, cap: Int, modifier: Modifier = Modifier) {
+fun Collage(
+    paths: List<String>, mode: Int, cap: Int, modifier: Modifier = Modifier,
+    useThumb: Boolean = true, onPick: ((Int) -> Unit)? = null
+) {
     if (paths.isEmpty()) return
     val shown = paths.take(cap)
     val extra = paths.size - shown.size
@@ -151,7 +155,11 @@ fun Collage(paths: List<String>, mode: Int, cap: Int, modifier: Modifier = Modif
             Row(Modifier.fillMaxWidth().weight(1f), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                 for (c in 0 until k) {
                     val idx = i + c
-                    Pic(shown[idx], Modifier.weight(1f).fillMaxHeight(), if (idx == shown.lastIndex) extra else 0)
+                    Pic(
+                        shown[idx],
+                        Modifier.weight(1f).fillMaxHeight().then(if (onPick != null) Modifier.clickable { onPick(idx) } else Modifier),
+                        if (idx == shown.lastIndex) extra else 0, useThumb
+                    )
                 }
             }
             i += k

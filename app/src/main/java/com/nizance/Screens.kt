@@ -12,7 +12,15 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -123,7 +131,7 @@ import java.io.File
 
 data class EditorReq(val id: Long, val folderId: Long?, val quick: Boolean, val list: Boolean)
 data class TabSpec(val emoji: String?, val label: String)
-data class FolderDlg(val folder: Folder?, val kind: String)
+data class FolderDlg(val folder: Folder?, val parent: Long?)
 
 // =====================================================================
 //  ⋮ sheet: projects & folders manager (kept out of sight until needed)
@@ -131,28 +139,29 @@ data class FolderDlg(val folder: Folder?, val kind: String)
 @Composable
 fun MoreSheet(
     folders: List<Folder>, notes: List<Note>, vm: VM,
-    onDismiss: () -> Unit, onNew: (String) -> Unit, onEdit: (Folder) -> Unit
+    onDismiss: () -> Unit, onNew: (Long?) -> Unit, onEdit: (Folder) -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     var del by remember { mutableStateOf<Folder?>(null) }
+    val rows = folders.filter { it.parentId == null }.flatMap { t -> listOf(t) + folders.filter { it.parentId == t.id } }
     ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
         Column(Modifier.padding(horizontal = 20.dp).padding(bottom = 16.dp).navigationBarsPadding()) {
-            Text("Projects & folders", fontFamily = titleFont(), fontSize = 22.sp)
-            Text("Rename, reorder, change layout or delete topics.", fontSize = 13.sp, color = cs.onSurfaceVariant)
+            Text("Topics & folders", fontFamily = titleFont(), fontSize = 22.sp)
+            Text("Topics hold folders and notes. Folders keep a topic tidy.", fontSize = 13.sp, color = cs.onSurfaceVariant)
             Spacer(Modifier.height(10.dp))
             LazyColumn(Modifier.heightIn(max = 420.dp)) {
-                items(folders.size) { idx ->
-                    val f = folders[idx]
+                items(rows.size) { idx ->
+                    val f = rows[idx]
+                    val sub = f.parentId != null
                     var m by remember { mutableStateOf(false) }
-                    Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(f.emoji, fontSize = 24.sp)
-                        Spacer(Modifier.width(12.dp))
+                    val n = notes.count { it.folderId == f.id || (!sub && folders.any { k -> k.parentId == f.id && k.id == it.folderId }) }
+                    Row(
+                        Modifier.fillMaxWidth().padding(start = if (sub) 28.dp else 0.dp).padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Column(Modifier.weight(1f)) {
-                            Text(f.name, fontSize = 16.sp, maxLines = 1)
-                            Text(
-                                (if (f.kind == "LIFE") "Life folder" else "Project") + " · " + notes.count { it.folderId == f.id } + " notes",
-                                fontSize = 12.sp, color = cs.onSurfaceVariant
-                            )
+                            Text(f.name, fontSize = if (sub) 15.sp else 17.sp, maxLines = 1)
+                            Text((if (sub) "Folder" else "Topic") + " · " + n + " notes", fontSize = 12.sp, color = cs.onSurfaceVariant)
                         }
                         Box {
                             IconButton(onClick = { m = true }) { Icon(Icons.Filled.MoreVert, null) }
@@ -160,6 +169,7 @@ fun MoreSheet(
                                 DropdownMenuItem(text = { Text("Move up") }, onClick = { vm.move(f, -1); m = false })
                                 DropdownMenuItem(text = { Text("Move down") }, onClick = { vm.move(f, 1); m = false })
                                 DropdownMenuItem(text = { Text("Rename") }, onClick = { m = false; onEdit(f) })
+                                if (!sub) DropdownMenuItem(text = { Text("Add folder inside") }, onClick = { m = false; onNew(f.id) })
                                 listOf("MOSAIC" to "Mosaic", "TILES" to "Tiles", "LIST" to "List", "COMPACT" to "Compact").forEach { g ->
                                     DropdownMenuItem(
                                         text = { Text((if (f.grid == g.first) "✓ " else "") + "Layout: " + g.second) },
@@ -173,17 +183,14 @@ fun MoreSheet(
                 }
             }
             Spacer(Modifier.height(12.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(onClick = { onNew("PROJECT") }) { Text("+ Project") }
-                OutlinedButton(onClick = { onNew("LIFE") }) { Text("+ Life folder") }
-            }
+            Button(onClick = { onNew(null) }) { Text("+ Topic") }
         }
     }
     del?.let { f ->
         AlertDialog(
             onDismissRequest = { del = null },
             title = { Text("Delete \u201C" + f.name + "\u201D?") },
-            text = { Text("Its notes are kept and move to the Inbox.") },
+            text = { Text(if (f.parentId == null) "Its folders are removed too. All notes are kept and move to the Inbox." else "Its notes are kept and move to the Inbox.") },
             confirmButton = { TextButton(onClick = { vm.deleteFolder(f); del = null }) { Text("Delete") } },
             dismissButton = { TextButton(onClick = { del = null }) { Text("Cancel") } }
         )
@@ -191,21 +198,62 @@ fun MoreSheet(
 }
 
 @Composable
-fun FolderDialog(d: FolderDlg, onDismiss: () -> Unit, onSave: (String, String) -> Unit) {
+fun FolderDialog(d: FolderDlg, onDismiss: () -> Unit, onSave: (String) -> Unit) {
     var name by remember { mutableStateOf(d.folder?.name ?: "") }
-    var emoji by remember { mutableStateOf(d.folder?.emoji ?: if (d.kind == "LIFE") "🌿" else "📁") }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (d.folder != null) "Rename" else if (d.kind == "LIFE") "New life folder" else "New project") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(value = emoji, onValueChange = { emoji = it.take(8) }, label = { Text("Emoji") }, singleLine = true)
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true)
-            }
-        },
-        confirmButton = { TextButton(onClick = { if (name.isNotBlank()) onSave(name.trim(), emoji.trim()) }) { Text("Save") } },
+        title = { Text(if (d.folder != null) "Rename" else if (d.parent != null) "New folder" else "New topic") },
+        text = { OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true) },
+        confirmButton = { TextButton(onClick = { if (name.isNotBlank()) onSave(name.trim()) }) { Text("Save") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
+}
+
+/** Full-screen photo preview: swipe between photos, pinch or double-tap to zoom. */
+@Composable
+fun PhotoViewer(paths: List<String>, start: Int, onClose: () -> Unit) {
+    val pager = rememberPagerState(initialPage = start.coerceIn(0, (paths.size - 1).coerceAtLeast(0)), pageCount = { paths.size })
+    var zoomed by remember { mutableStateOf(false) }
+    Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Box(Modifier.fillMaxSize().background(Color.Black)) {
+            HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = !zoomed) { i ->
+                var scale by remember { mutableStateOf(1f) }
+                var off by remember { mutableStateOf(Offset.Zero) }
+                AsyncImage(
+                    model = File(paths[i]), contentDescription = null, contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                        .pointerInput(Unit) {
+                            detectTapGestures(onDoubleTap = {
+                                if (scale > 1f) { scale = 1f; off = Offset.Zero } else scale = 2.5f
+                                zoomed = scale > 1f
+                            })
+                        }
+                        .pointerInput(Unit) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val ev = awaitPointerEvent()
+                                    if (ev.changes.size >= 2 || scale > 1f) {
+                                        val z = ev.calculateZoom()
+                                        val pan = ev.calculatePan()
+                                        scale = (scale * z).coerceIn(1f, 5f)
+                                        off = if (scale > 1f) off + pan else Offset.Zero
+                                        zoomed = scale > 1f
+                                        ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    }
+                                } while (ev.changes.any { it.pressed })
+                            }
+                        }
+                        .graphicsLayer { scaleX = scale; scaleY = scale; translationX = off.x; translationY = off.y }
+                )
+            }
+            Row(Modifier.fillMaxWidth().statusBarsPadding().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Close", tint = Color.White) }
+                Spacer(Modifier.weight(1f))
+                Text("${pager.currentPage + 1} / ${paths.size}", color = Color.White, modifier = Modifier.padding(end = 12.dp))
+            }
+        }
+    }
 }
 
 // =====================================================================
@@ -233,6 +281,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
     var mm by remember { mutableStateOf(false) }
     var confirm by remember { mutableStateOf(false) }
     var pm by remember { mutableStateOf(false) }
+    var viewer by remember { mutableStateOf<Int?>(null) }
     var manage by remember { mutableStateOf(false) }
 
     // Autosave 450ms after the last change.
@@ -263,7 +312,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
     }
 
     val bg = if (d.colorIdx == 0) cs.background else NoteTints[d.colorIdx].copy(alpha = .10f).compositeOver(cs.background)
-    val folderLabel = (folders.firstOrNull { it.id == d.folderId }?.let { it.emoji + " " + it.name } ?: "📥 Inbox") + " ▾"
+    val folderLabel = (folders.firstOrNull { it.id == d.folderId }?.let { f -> if (f.parentId == null) f.name else (folders.firstOrNull { it.id == f.parentId }?.name ?: "") + " › " + f.name } ?: "Inbox") + " ▾"
 
     Column(Modifier.fillMaxSize().background(bg).statusBarsPadding().navigationBarsPadding().imePadding()) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -272,9 +321,12 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
             Box {
                 Pill(folderLabel, false) { fm = true }
                 DropdownMenu(expanded = fm, onDismissRequest = { fm = false }) {
-                    DropdownMenuItem(text = { Text("📥 Inbox") }, onClick = { d = d.copy(folderId = null); fm = false })
-                    folders.forEach { f ->
-                        DropdownMenuItem(text = { Text(f.emoji + " " + f.name) }, onClick = { d = d.copy(folderId = f.id); fm = false })
+                    DropdownMenuItem(text = { Text("Inbox") }, onClick = { d = d.copy(folderId = null); fm = false })
+                    folders.filter { it.parentId == null }.flatMap { t -> listOf(t) + folders.filter { it.parentId == t.id } }.forEach { f ->
+                        DropdownMenuItem(
+                            text = { Text((if (f.parentId != null) "    ↳ " else "") + f.name) },
+                            onClick = { d = d.copy(folderId = f.id); fm = false }
+                        )
                     }
                 }
             }
@@ -299,7 +351,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
             val imgs = d.imageList
             if (imgs.isNotEmpty()) {
                 val h = if (d.photoMode == 2) 120.dp else if (imgs.size == 1) 260.dp else 230.dp
-                Collage(imgs, d.photoMode, 12, Modifier.fillMaxWidth().height(h))
+                Collage(imgs, d.photoMode, 12, Modifier.fillMaxWidth().height(h), useThumb = false, onPick = { viewer = it })
                 if (manage) {
                     Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         imgs.forEach { p ->
@@ -369,6 +421,8 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
             Text("Edited " + fmt(d.updated), fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(end = 12.dp))
         }
     }
+
+    viewer?.let { v -> PhotoViewer(d.imageList, v) { viewer = null } }
 
     if (confirm) {
         AlertDialog(

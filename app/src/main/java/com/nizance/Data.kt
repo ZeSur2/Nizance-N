@@ -27,6 +27,8 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
@@ -45,7 +47,8 @@ data class Folder(
     val kind: String = "PROJECT",
     val tabbed: Boolean = false,
     val grid: String = "MOSAIC",
-    val sort: Int = 0
+    val sort: Int = 0,
+    val parentId: Long? = null   // null = topic, otherwise a folder inside that topic
 )
 
 /** images = file paths joined by \n.  photoMode: 0 auto, 1 grid, 2 strip, 3 hero. */
@@ -95,14 +98,25 @@ interface NoteDao {
     @Query("UPDATE notes SET folderId = NULL WHERE folderId = :id") suspend fun orphan(id: Long)
 }
 
-@Database(entities = [Folder::class, Note::class], version = 1, exportSchema = false)
+val MIG_1_2 = object : Migration(1, 2) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE folders ADD COLUMN parentId INTEGER")
+    }
+}
+
+fun thumbOf(p: String): String {
+    val t = p.removeSuffix(".jpg") + "_t.jpg"
+    return if (File(t).exists()) t else p
+}
+
+@Database(entities = [Folder::class, Note::class], version = 2, exportSchema = false)
 abstract class Db : RoomDatabase() {
     abstract fun dao(): NoteDao
 
     companion object {
         @Volatile private var inst: Db? = null
         fun get(c: Context): Db = inst ?: synchronized(this) {
-            inst ?: Room.databaseBuilder(c.applicationContext, Db::class.java, "nizance.db").build().also { inst = it }
+            inst ?: Room.databaseBuilder(c.applicationContext, Db::class.java, "nizance.db").addMigrations(MIG_1_2).build().also { inst = it }
         }
     }
 }
@@ -139,14 +153,16 @@ class VM(app: Application) : AndroidViewModel(app) {
     // ---- State Desk memory ----
     var deskFolder by mutableLongStateOf(prefs.getLong("deskF", -1L))
         private set
+    var deskSub by mutableLongStateOf(prefs.getLong("deskS", -1L))
+        private set
     var deskShow by mutableStateOf(prefs.getBoolean("deskShow", false))
         private set
     var deskTag by mutableStateOf(prefs.getString("deskTag", null))
         private set
 
-    fun setDesk(folder: Long = deskFolder, show: Boolean = deskShow, tag: String? = deskTag) {
-        deskFolder = folder; deskShow = show; deskTag = tag
-        prefs.edit().putLong("deskF", folder).putBoolean("deskShow", show).putString("deskTag", tag).apply()
+    fun setDesk(folder: Long = deskFolder, sub: Long = deskSub, show: Boolean = deskShow, tag: String? = deskTag) {
+        deskFolder = folder; deskSub = sub; deskShow = show; deskTag = tag
+        prefs.edit().putLong("deskF", folder).putLong("deskS", sub).putBoolean("deskShow", show).putString("deskTag", tag).apply()
     }
 
     // ---- Menu: which topic sections are expanded ----
@@ -177,31 +193,32 @@ class VM(app: Application) : AndroidViewModel(app) {
     fun delete(n: Note) {
         viewModelScope.launch {
             dao.deleteNote(n)
-            n.imageList.forEach { File(it).delete() }
+            n.imageList.forEach { File(it).delete(); File(it.removeSuffix(".jpg") + "_t.jpg").delete() }
             if (lastNoteId == n.id) markLast(-1L)
         }
     }
 
-    fun addFolder(name: String, emoji: String, kind: String) {
+    fun addFolder(name: String, parent: Long?) {
         viewModelScope.launch {
             dao.insertFolder(
-                Folder(
-                    name = name.trim(),
-                    emoji = emoji.ifBlank { if (kind == "LIFE") "🌿" else "📁" },
-                    kind = kind,
-                    sort = folders.value.size
-                )
+                Folder(name = name.trim(), emoji = "", kind = "TOPIC", parentId = parent,
+                    sort = folders.value.count { it.parentId == parent })
             )
         }
     }
 
     fun updateFolder(f: Folder) { viewModelScope.launch { dao.updateFolder(f) } }
 
-    fun deleteFolder(f: Folder) { viewModelScope.launch { dao.orphan(f.id); dao.deleteFolder(f) } }
+    fun deleteFolder(f: Folder) {
+        viewModelScope.launch {
+            val all = folders.value.filter { it.parentId == f.id } + f
+            all.forEach { dao.orphan(it.id); dao.deleteFolder(it) }
+        }
+    }
 
     fun move(f: Folder, delta: Int) {
         viewModelScope.launch {
-            val l = folders.value.toMutableList()
+            val l = folders.value.filter { it.parentId == f.parentId }.toMutableList()
             val i = l.indexOfFirst { it.id == f.id }
             val j = i + delta
             if (i < 0 || j !in l.indices) return@launch
@@ -213,6 +230,13 @@ class VM(app: Application) : AndroidViewModel(app) {
     /** Copies picked photos into app storage, downscaled (max ~2400px) + JPEG 85 so notes stay light. */
     suspend fun importImages(uris: List<Uri>): List<String> =
         withContext(Dispatchers.IO) { uris.mapNotNull { compress(it) } }
+
+    private fun scaled(b: Bitmap, max: Int): Bitmap {
+        val m = maxOf(b.width, b.height)
+        if (m <= max) return b
+        val r = max.toFloat() / m
+        return Bitmap.createScaledBitmap(b, (b.width * r).toInt().coerceAtLeast(1), (b.height * r).toInt().coerceAtLeast(1), true)
+    }
 
     private fun compress(uri: Uri): String? = try {
         val app = getApplication<Application>()
@@ -239,8 +263,10 @@ class VM(app: Application) : AndroidViewModel(app) {
                 Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, Matrix().apply { postRotate(deg) }, true)
             } else bmp
             val dir = File(app.filesDir, "img").apply { mkdirs() }
-            val f = File(dir, "${System.nanoTime()}.jpg")
-            FileOutputStream(f).use { out.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+            val name = System.nanoTime().toString()
+            val f = File(dir, "$name.jpg")
+            FileOutputStream(f).use { scaled(out, 1920).compress(Bitmap.CompressFormat.JPEG, 85, it) }
+            FileOutputStream(File(dir, name + "_t.jpg")).use { scaled(out, 640).compress(Bitmap.CompressFormat.JPEG, 80, it) }
             f.absolutePath
         }
     } catch (e: Exception) {
