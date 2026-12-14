@@ -35,6 +35,11 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 import java.io.File
 import java.io.FileOutputStream
 
@@ -64,6 +69,7 @@ data class Note(
     val colorIdx: Int = 0,
     val images: String = "",
     val photoMode: Int = 0,
+    val sections: String? = null,   // JSON array of boxed "sectionized" texts
     val created: Long = System.currentTimeMillis(),
     val updated: Long = System.currentTimeMillis()
 )
@@ -83,7 +89,7 @@ fun String.toItems(): List<CItem> = split('\n').map {
 fun List<CItem>.toBody(): String = joinToString("\n") { (if (it.done) "[x] " else "[ ] ") + it.text }
 
 fun Note.isBlankNote(): Boolean =
-    title.isBlank() && shortTitle.isBlank() && images.isBlank() &&
+    title.isBlank() && shortTitle.isBlank() && images.isBlank() && sectionList().isEmpty() &&
         (if (isList) body.toItems().all { it.text.isBlank() } else body.isBlank())
 
 @Dao
@@ -104,19 +110,34 @@ val MIG_1_2 = object : Migration(1, 2) {
     }
 }
 
+val MIG_2_3 = object : Migration(2, 3) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE notes ADD COLUMN sections TEXT")
+    }
+}
+
+fun Note.sectionList(): List<String> = try {
+    val a = JSONArray(sections ?: "[]")
+    List(a.length()) { a.getString(it) }
+} catch (e: Exception) {
+    emptyList()
+}
+
+fun List<String>.toSectionJson(): String? = if (isEmpty()) null else JSONArray(this).toString()
+
 fun thumbOf(p: String): String {
     val t = p.removeSuffix(".jpg") + "_t.jpg"
     return if (File(t).exists()) t else p
 }
 
-@Database(entities = [Folder::class, Note::class], version = 2, exportSchema = false)
+@Database(entities = [Folder::class, Note::class], version = 3, exportSchema = false)
 abstract class Db : RoomDatabase() {
     abstract fun dao(): NoteDao
 
     companion object {
         @Volatile private var inst: Db? = null
         fun get(c: Context): Db = inst ?: synchronized(this) {
-            inst ?: Room.databaseBuilder(c.applicationContext, Db::class.java, "nizance.db").addMigrations(MIG_1_2).build().also { inst = it }
+            inst ?: Room.databaseBuilder(c.applicationContext, Db::class.java, "nizance.db").addMigrations(MIG_1_2, MIG_2_3).build().also { inst = it }
         }
     }
 }
@@ -225,6 +246,228 @@ class VM(app: Application) : AndroidViewModel(app) {
             l.add(j, l.removeAt(i))
             l.forEachIndexed { k, x -> if (x.sort != k) dao.updateFolder(x.copy(sort = k)) }
         }
+    }
+
+    // ---------- multi-select ----------
+    val selNotes = mutableStateListOf<Long>()
+    val selFolders = mutableStateListOf<Long>()
+    val selecting: Boolean get() = selNotes.isNotEmpty() || selFolders.isNotEmpty()
+
+    fun toggleNoteSel(id: Long) { if (!selNotes.remove(id)) selNotes.add(id) }
+    fun toggleFolderSel(id: Long) { if (!selFolders.remove(id)) selFolders.add(id) }
+    fun clearSel() { selNotes.clear(); selFolders.clear() }
+
+    /** Select everything that sits in the same topic/folder as the last item you selected. */
+    fun selectAllInContext() {
+        val fl = folders.value
+        val nl = notes.value
+        val container: Long? = if (selNotes.isNotEmpty()) {
+            nl.firstOrNull { it.id == selNotes.last() }?.folderId
+        } else {
+            fl.firstOrNull { it.id == selFolders.last() }?.parentId
+        }
+        nl.filter { it.folderId == container }.forEach { if (!selNotes.contains(it.id)) selNotes.add(it.id) }
+        if (container != null) fl.filter { it.parentId == container }.forEach { if (!selFolders.contains(it.id)) selFolders.add(it.id) }
+    }
+
+    fun deleteSelected() {
+        val ns = selNotes.toList()
+        val fs = selFolders.toList()
+        clearSel()
+        viewModelScope.launch {
+            notes.value.filter { ns.contains(it.id) }.forEach { n ->
+                dao.deleteNote(n)
+                n.imageList.forEach { File(it).delete(); File(it.removeSuffix(".jpg") + "_t.jpg").delete() }
+                if (lastNoteId == n.id) markLast(-1L)
+            }
+            fs.forEach { fid ->
+                val f = folders.value.firstOrNull { it.id == fid }
+                if (f != null) (folders.value.filter { it.parentId == fid } + f).forEach { dao.orphan(it.id); dao.deleteFolder(it) }
+            }
+        }
+    }
+
+    fun moveNotes(ids: List<Long>, folderId: Long?) {
+        viewModelScope.launch {
+            notes.value.filter { ids.contains(it.id) }.forEach { dao.upsertNote(it.copy(folderId = folderId)) }
+        }
+    }
+
+    // ---------- export / import (zip = data.json + images/) ----------
+    fun exportTo(uri: Uri, fSel: Set<Long>, nSel: Set<Long>, done: (String) -> Unit) {
+        viewModelScope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                try { buildExport(uri, fSel, nSel) } catch (e: Exception) { "Export failed: " + (e.message ?: "unknown error") }
+            }
+            done(msg)
+        }
+    }
+
+    private fun buildExport(uri: Uri, fSel: Set<Long>, nSel: Set<Long>): String {
+        val allF = folders.value
+        val allN = notes.value
+        val fin = HashSet<Long>()
+        fSel.forEach { id -> fin.add(id); allF.filter { it.parentId == id }.forEach { k -> fin.add(k.id) } }
+        val nin = HashSet<Long>(nSel)
+        allN.forEach { n -> val fid = n.folderId; if (fid != null && fin.contains(fid)) nin.add(n.id) }
+        allN.filter { nin.contains(it.id) }.forEach { n -> val fid = n.folderId; if (fid != null) fin.add(fid) }
+        allF.filter { fin.contains(it.id) }.forEach { f -> val p = f.parentId; if (p != null) fin.add(p) }
+
+        val files = LinkedHashMap<String, File>()
+        fun noteJson(n: Note): JSONObject {
+            val imgs = JSONArray()
+            n.imageList.forEach { p ->
+                val f = File(p)
+                if (f.exists()) { val name = "images/" + f.name; files[name] = f; imgs.put(name) }
+            }
+            return JSONObject().put("title", n.title).put("shortTitle", n.shortTitle).put("body", n.body)
+                .put("isList", n.isList).put("pinned", n.pinned).put("color", n.colorIdx).put("photoMode", n.photoMode)
+                .put("created", n.created).put("updated", n.updated)
+                .put("sections", JSONArray(n.sectionList())).put("images", imgs)
+        }
+        fun notesIn(fid: Long?): JSONArray {
+            val a = JSONArray()
+            allN.filter { it.folderId == fid && nin.contains(it.id) }.sortedBy { it.created }.forEach { a.put(noteJson(it)) }
+            return a
+        }
+        val topics = JSONArray()
+        allF.filter { it.parentId == null && fin.contains(it.id) }.forEach { t ->
+            val fo = JSONArray()
+            allF.filter { it.parentId == t.id && fin.contains(it.id) }.forEach { k ->
+                fo.put(JSONObject().put("name", k.name).put("grid", k.grid).put("notes", notesIn(k.id)))
+            }
+            topics.put(JSONObject().put("name", t.name).put("grid", t.grid).put("folders", fo).put("notes", notesIn(t.id)))
+        }
+        val root = JSONObject().put("app", "nizance").put("format", 1).put("topics", topics).put("inbox", notesIn(null))
+
+        getApplication<Application>().contentResolver.openOutputStream(uri)?.use { os ->
+            ZipOutputStream(os.buffered()).use { z ->
+                z.putNextEntry(ZipEntry("data.json"))
+                z.write(root.toString(2).toByteArray(Charsets.UTF_8))
+                z.closeEntry()
+                files.forEach { (name, f) ->
+                    z.putNextEntry(ZipEntry(name))
+                    f.inputStream().use { it.copyTo(z) }
+                    z.closeEntry()
+                }
+            }
+        }
+        return "Exported " + nin.size + " notes in " + fin.size + " topics/folders"
+    }
+
+    fun importFrom(uri: Uri, done: (String) -> Unit) {
+        viewModelScope.launch {
+            val msg = withContext(Dispatchers.IO) {
+                try { readImport(uri) } catch (e: Exception) { "Import failed: " + (e.message ?: "unknown error") }
+            }
+            done(msg)
+        }
+    }
+
+    private fun makeThumb(f: File) {
+        try {
+            val o = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(f.path, o)
+            var s = 1
+            while (maxOf(o.outWidth, o.outHeight) / s > 1280) s *= 2
+            val sample = s
+            val b = BitmapFactory.decodeFile(f.path, BitmapFactory.Options().apply { inSampleSize = sample }) ?: return
+            FileOutputStream(File(f.parentFile, f.name.removeSuffix(".jpg") + "_t.jpg")).use {
+                scaled(b, 640).compress(Bitmap.CompressFormat.JPEG, 80, it)
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    private suspend fun readImport(uri: Uri): String {
+        val app = getApplication<Application>()
+        val dir = File(app.filesDir, "img").apply { mkdirs() }
+        var json: String? = null
+        val imgMap = HashMap<String, String>()
+        app.contentResolver.openInputStream(uri)?.use { ins ->
+            ZipInputStream(ins.buffered()).use { z ->
+                var e = z.nextEntry
+                while (e != null) {
+                    val name = e.name
+                    if (name == "data.json") {
+                        json = z.readBytes().toString(Charsets.UTF_8)
+                    } else if (name.startsWith("images/") && !e.isDirectory) {
+                        val f = File(dir, System.nanoTime().toString() + ".jpg")
+                        FileOutputStream(f).use { o -> z.copyTo(o) }
+                        makeThumb(f)
+                        imgMap[name] = f.absolutePath
+                    }
+                    e = z.nextEntry
+                }
+            }
+        }
+        val text = json ?: return "Not a Nizance export (no data.json found)"
+        val root = JSONObject(text)
+        if (root.optString("app") != "nizance") return "Not a Nizance export"
+
+        val created = ArrayList<Folder>()
+        val existing = notes.value
+        var addedN = 0
+        var addedF = 0
+
+        suspend fun ensureFolder(name: String, parent: Long?, grid: String): Long {
+            val all = folders.value + created
+            val ex = all.firstOrNull { it.name == name && it.parentId == parent }
+            if (ex != null) return ex.id
+            val sort = all.count { it.parentId == parent }
+            val f = Folder(name = name, emoji = "", kind = "TOPIC", grid = grid, parentId = parent, sort = sort)
+            val id = dao.insertFolder(f)
+            created.add(f.copy(id = id))
+            addedF++
+            return id
+        }
+
+        suspend fun addNotes(arr: JSONArray?, fid: Long?) {
+            if (arr == null) return
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                val title = o.optString("title")
+                val body = o.optString("body")
+                val cr = o.optLong("created", System.currentTimeMillis())
+                if (existing.any { it.created == cr && it.title == title && it.body == body && it.folderId == fid }) continue
+                val paths = ArrayList<String>()
+                val im = o.optJSONArray("images")
+                if (im != null) {
+                    for (k in 0 until im.length()) { imgMap[im.getString(k)]?.let { paths.add(it) } }
+                }
+                val sec = ArrayList<String>()
+                val sa = o.optJSONArray("sections")
+                if (sa != null) {
+                    for (k in 0 until sa.length()) { sec.add(sa.getString(k)) }
+                }
+                dao.upsertNote(
+                    Note(
+                        folderId = fid, title = title, shortTitle = o.optString("shortTitle"), body = body,
+                        isList = o.optBoolean("isList"), pinned = o.optBoolean("pinned"), colorIdx = o.optInt("color"),
+                        images = paths.joinToString("\n"), photoMode = o.optInt("photoMode"), sections = sec.toSectionJson(),
+                        created = cr, updated = o.optLong("updated", cr)
+                    )
+                )
+                addedN++
+            }
+        }
+
+        val topics = root.optJSONArray("topics")
+        for (i in 0 until (topics?.length() ?: 0)) {
+            if (topics == null) break
+            val t = topics.getJSONObject(i)
+            val tid = ensureFolder(t.optString("name"), null, t.optString("grid", "MOSAIC"))
+            addNotes(t.optJSONArray("notes"), tid)
+            val fo = t.optJSONArray("folders")
+            for (j in 0 until (fo?.length() ?: 0)) {
+                if (fo == null) break
+                val k = fo.getJSONObject(j)
+                val kid = ensureFolder(k.optString("name"), tid, k.optString("grid", "MOSAIC"))
+                addNotes(k.optJSONArray("notes"), kid)
+            }
+        }
+        addNotes(root.optJSONArray("inbox"), null)
+        return "Imported " + addedN + " notes, " + addedF + " new topics/folders"
     }
 
     /** Copies picked photos into app storage, downscaled (max ~2400px) + JPEG 85 so notes stay light. */

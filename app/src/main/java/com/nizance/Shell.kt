@@ -3,6 +3,22 @@
 package com.nizance
 
 import android.app.Activity
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.SelectAll
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalContext
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -136,14 +152,36 @@ fun App(vm: VM) {
     val page = pager.currentPage
     val deskFolder = folders.firstOrNull { it.id == vm.deskFolder } ?: folders.firstOrNull()
     val glow = Presets[vm.themeIdx.coerceIn(0, Presets.lastIndex)].glow
+    val ctx = LocalContext.current
+    var confirmDel by remember { mutableStateOf(false) }
+    var moveSel by remember { mutableStateOf(false) }
+    var pendingExport by remember { mutableStateOf<Pair<Set<Long>, Set<Long>>?>(null) }
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        val pe = pendingExport
+        if (uri != null && pe != null) {
+            vm.exportTo(uri, pe.first, pe.second) { msg ->
+                Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show()
+                vm.clearSel()
+            }
+        }
+        pendingExport = null
+    }
+    val importLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.importFrom(uri) { msg -> Toast.makeText(ctx, msg, Toast.LENGTH_LONG).show() }
+    }
+    fun startExport(f: Set<Long>, n: Set<Long>) {
+        pendingExport = f to n
+        exportLauncher.launch("Nizance-export.zip")
+    }
+    val sel = SelCtl(vm.selNotes.toList(), vm.selFolders.toList(), { vm.toggleNoteSel(it) }, { vm.toggleFolderSel(it) })
 
-    // State Desk is fullscreen: hide the status bar there (swipe from top to peek).
+    // Whole app is fullscreen: status bar hidden everywhere (swipe from the top edge to peek).
     val view = LocalView.current
-    LaunchedEffect(page) {
+    LaunchedEffect(page, editor == null, more) {
         val w = (view.context as? Activity)?.window ?: return@LaunchedEffect
         val c = WindowCompat.getInsetsController(w, view)
         c.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        if (page == 1) c.hide(WindowInsetsCompat.Type.statusBars()) else c.show(WindowInsetsCompat.Type.statusBars())
+        c.hide(WindowInsetsCompat.Type.statusBars())
     }
 
     val deskSubF = folders.firstOrNull { it.id == vm.deskSub && it.parentId == deskFolder?.id }
@@ -164,7 +202,9 @@ fun App(vm: VM) {
     fun go(i: Int) { scope.launch { pager.animateScrollToPage(i) } }
 
     BackHandler(enabled = editor == null && page != 0) { go(0) }
+    BackHandler(enabled = editor == null && vm.selecting) { vm.clearSel() }
 
+    CompositionLocalProvider(LocalSel provides sel) {
     Surface(Modifier.fillMaxSize(), color = cs.background, contentColor = cs.onBackground) {
         Box(
             Modifier.fillMaxSize().drawBehind {
@@ -196,6 +236,18 @@ fun App(vm: VM) {
                 }
             }
 
+            AnimatedVisibility(
+                visible = vm.selecting, modifier = Modifier.align(Alignment.TopCenter),
+                enter = fadeIn(tween(140)) + slideInVertically(tween(180)) { -it / 2 },
+                exit = fadeOut(tween(120))
+            ) {
+                SelectionBar(
+                    count = vm.selNotes.size + vm.selFolders.size, canMove = vm.selNotes.isNotEmpty(),
+                    onClose = { vm.clearSel() }, onAll = { vm.selectAllInContext() }, onMove = { moveSel = true },
+                    onExport = { startExport(vm.selFolders.toSet(), vm.selNotes.toSet()) }, onDelete = { confirmDel = true }
+                )
+            }
+
             // transparent bottom bar (soft fade so labels stay readable over scrolling content)
             Box(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
@@ -204,7 +256,7 @@ fun App(vm: VM) {
             ) { BottomBar(page) { go(it) } }
 
             // floating + : tap = menu · double-tap = quick note · swipe left = last note
-            Fab(
+            if (!vm.selecting) Fab(
                 Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 18.dp, bottom = 74.dp),
                 onTap = { plus = true },
                 onSwipeUp = { plus = false; quickNote() },
@@ -235,11 +287,14 @@ fun App(vm: VM) {
             }
         }
     }
+    }
 
     if (more) {
         MoreSheet(
             folders, notes, vm, onDismiss = { more = false },
-            onNew = { p -> dlg = FolderDlg(null, p) }, onEdit = { f -> dlg = FolderDlg(f, f.parentId) }
+            onNew = { p -> dlg = FolderDlg(null, p) }, onEdit = { f -> dlg = FolderDlg(f, f.parentId) },
+            onExport = { f, n -> more = false; startExport(f, n) },
+            onImport = { more = false; importLauncher.launch(arrayOf("*/*")) }
         )
     }
     dlg?.let { d ->
@@ -248,6 +303,42 @@ fun App(vm: VM) {
             if (f == null) vm.addFolder(name, d.parent) else vm.updateFolder(f.copy(name = name))
             dlg = null
         }
+    }
+    if (confirmDel) {
+        AlertDialog(
+            onDismissRequest = { confirmDel = false },
+            title = { Text("Delete " + (vm.selNotes.size + vm.selFolders.size) + " selected?") },
+            text = {
+                Text(
+                    if (vm.selFolders.isNotEmpty()) "Selected folders are removed. Notes inside them that you didn't select move to the Inbox."
+                    else "This can't be undone."
+                )
+            },
+            confirmButton = { TextButton(onClick = { confirmDel = false; vm.deleteSelected() }) { Text("Delete") } },
+            dismissButton = { TextButton(onClick = { confirmDel = false }) { Text("Cancel") } }
+        )
+    }
+    if (moveSel) {
+        MoveDialog(folders, { id -> vm.moveNotes(vm.selNotes.toList(), id); vm.clearSel(); moveSel = false }, { moveSel = false })
+    }
+}
+
+@Composable
+fun SelectionBar(
+    count: Int, canMove: Boolean, onClose: () -> Unit, onAll: () -> Unit,
+    onMove: () -> Unit, onExport: () -> Unit, onDelete: () -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().background(cs.background).topInset().height(60.dp).padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Cancel") }
+        Text("$count selected", fontSize = 18.sp, fontWeight = FontWeight.Medium, modifier = Modifier.weight(1f))
+        IconButton(onClick = onAll) { Icon(Icons.Filled.SelectAll, "Select all") }
+        if (canMove) IconButton(onClick = onMove) { Icon(Icons.Filled.Folder, "Move to…") }
+        IconButton(onClick = onExport) { Icon(Icons.Filled.Share, "Export") }
+        IconButton(onClick = onDelete) { Icon(Icons.Filled.Delete, "Delete") }
     }
 }
 
@@ -338,7 +429,7 @@ fun MenuPane(
     val q = query.trim()
     val topics = folders.filter { it.parentId == null }
 
-    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+    Column(Modifier.fillMaxSize().topInset()) {
         Row(Modifier.fillMaxWidth().height(60.dp).padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Spacer(Modifier.width(10.dp))
             if (searching) {
@@ -367,7 +458,7 @@ fun MenuPane(
         Spacer(Modifier.height(6.dp))
         Box(Modifier.weight(1f)) {
             val results = if (q.isEmpty()) emptyList() else notes.filter {
-                it.title.contains(q, true) || it.body.contains(q, true) || it.shortTitle.contains(q, true)
+                it.title.contains(q, true) || it.body.contains(q, true) || it.shortTitle.contains(q, true) || (it.sections ?: "").contains(q, true)
             }
             when {
                 searching && q.isNotEmpty() ->
@@ -402,26 +493,7 @@ fun MenuPane(
                                 exit = shrinkVertically(tween(200)) + fadeOut(tween(120))
                             ) {
                                 Column {
-                                    kids.forEach { k ->
-                                        val kl = notes.filter { it.folderId == k.id }
-                                        val ko = vm.openSections.contains(k.id)
-                                        Row(
-                                            Modifier.fillMaxWidth()
-                                                .combinedClickable(onClick = { vm.toggleSection(k.id) }, onLongClick = { onDesk(k) })
-                                                .padding(start = 36.dp, end = 20.dp, top = 12.dp, bottom = 12.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(k.name, fontSize = 15.sp, color = cs.onBackground)
-                                            if (kl.isNotEmpty()) Text("  (" + kl.size + ")", fontSize = 15.sp, color = cs.onSurfaceVariant)
-                                            Spacer(Modifier.weight(1f))
-                                            Icon(Icons.Filled.KeyboardArrowDown, null, tint = cs.onSurfaceVariant, modifier = Modifier.rotate(if (ko) 180f else 0f))
-                                        }
-                                        AnimatedVisibility(
-                                            visible = ko,
-                                            enter = expandVertically(tween(220)) + fadeIn(tween(160)),
-                                            exit = shrinkVertically(tween(180)) + fadeOut(tween(100))
-                                        ) { NoteFlow(kl, k.grid, onNote) }
-                                    }
+                                    FolderGrid(kids, notes, onDesk)
                                     NoteFlow(list, f.grid, onNote)
                                 }
                             }
@@ -442,7 +514,23 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
     val look = LocalLook.current
     var pick by remember { mutableStateOf(false) }
     var opt by remember { mutableStateOf(false) }
-    Column(Modifier.fillMaxSize().statusBarsPadding()) {
+    var expanded by remember { mutableStateOf(false) }
+    val topics = folders.filter { it.parentId == null }
+    // pull down while already at the top -> the topic picker + filter grow into big tiles
+    val nested = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (available.y < -12f && expanded) expanded = false
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (available.y > 16f) expanded = true
+                return Offset.Zero
+            }
+        }
+    }
+    Column(Modifier.fillMaxSize().topInset()) {
         Box(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 8.dp)) {
             Box(Modifier.align(Alignment.Center)) {
                 Row(
@@ -453,7 +541,7 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                     Icon(Icons.Filled.ArrowDropDown, null)
                 }
                 DropdownMenu(expanded = pick, onDismissRequest = { pick = false }) {
-                    folders.filter { it.parentId == null }.forEach { t ->
+                    topics.forEach { t ->
                         DropdownMenuItem(
                             text = { Text(t.name) },
                             leadingIcon = if (t.id == f?.id) ({ Icon(Icons.Filled.Check, null) }) else null,
@@ -469,6 +557,25 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                         text = { Text(if (vm.deskShow) "Hide notes" else "Show notes") },
                         onClick = { vm.setDesk(show = !vm.deskShow); opt = false }
                     )
+                }
+            }
+        }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(spring(dampingRatio = .85f, stiffness = 380f)) + fadeIn(tween(160)),
+            exit = shrinkVertically(tween(200)) + fadeOut(tween(120))
+        ) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                LazyRow(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(topics, key = { it.id }) { t ->
+                        BigTile(t.name, t.id == f?.id, Modifier.size(width = 116.dp, height = 92.dp)) {
+                            vm.setDesk(folder = t.id, sub = -1L, tag = null)
+                            expanded = false
+                        }
+                    }
+                }
+                BigTile(if (vm.deskShow) "Hide notes" else "Show notes", false, Modifier.size(width = 96.dp, height = 92.dp), filter = true) {
+                    vm.setDesk(show = !vm.deskShow)
                 }
             }
         }
@@ -511,9 +618,9 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
             }
             val tiles = if (sub == null) kids else emptyList()
             val cols = colsFor(box.grid)
-            Box(Modifier.weight(1f)) {
+            Box(Modifier.weight(1f).nestedScroll(nested)) {
                 if (tiles.isEmpty() && (!showNotes || shown.isEmpty())) {
-                    Empty(if (showNotes) "Nothing here yet.\nSwipe up on + to jot something down." else "No folders in this topic yet.\nOptions → Show notes.")
+                    Empty(if (showNotes) "Nothing here yet.\nSwipe up on + to jot something down." else "No folders in this topic yet.\nPull down for Show notes.")
                 } else {
                     LazyVerticalStaggeredGrid(
                         columns = StaggeredGridCells.Fixed(cols),
@@ -523,7 +630,7 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         items(tiles, key = { "f" + it.id }) { k ->
-                            TagTile(k.name, notes.count { it.folderId == k.id }) { vm.setDesk(sub = k.id, tag = null) }
+                            FolderTile(k, notes.count { it.folderId == k.id }) { vm.setDesk(sub = k.id, tag = null) }
                         }
                         if (showNotes) {
                             items(
@@ -544,7 +651,7 @@ fun TagTile(name: String, count: Int, onClick: () -> Unit) {
     val look = LocalLook.current
     val shape = RoundedCornerShape(look.radius)
     Column(
-        Modifier.fillMaxWidth().bounceClick(onClick).clip(shape).background(cs.surface.copy(alpha = look.glass))
+        Modifier.fillMaxWidth().bounceClick(onClick = onClick).clip(shape).background(cs.surface.copy(alpha = look.glass))
             .border(1.dp, cs.outline.copy(alpha = .28f), shape).padding(18.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -565,7 +672,7 @@ fun StylePane(vm: VM) {
         modifier = Modifier.padding(top = 26.dp, bottom = 10.dp)
     )
     Column(
-        Modifier.fillMaxSize().statusBarsPadding().verticalScroll(rememberScrollState())
+        Modifier.fillMaxSize().topInset().verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp).padding(bottom = 160.dp)
     ) {
         Text("Style", fontFamily = titleFont(), fontSize = 26.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(vertical = 16.dp))
@@ -615,6 +722,6 @@ fun StylePane(vm: VM) {
         Label("Card glass")
         Slider(value = vm.glass, onValueChange = { vm.setLook(glass = it) }, valueRange = .35f..1f)
 
-        Text("Nizance 0.3", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
+        Text("Nizance 0.4", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
     }
 }

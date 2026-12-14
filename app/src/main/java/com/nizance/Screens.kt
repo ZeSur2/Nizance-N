@@ -12,6 +12,28 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ViewAgenda
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -139,7 +161,8 @@ data class FolderDlg(val folder: Folder?, val parent: Long?)
 @Composable
 fun MoreSheet(
     folders: List<Folder>, notes: List<Note>, vm: VM,
-    onDismiss: () -> Unit, onNew: (Long?) -> Unit, onEdit: (Folder) -> Unit
+    onDismiss: () -> Unit, onNew: (Long?) -> Unit, onEdit: (Folder) -> Unit,
+    onExport: (Set<Long>, Set<Long>) -> Unit, onImport: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     var del by remember { mutableStateOf<Folder?>(null) }
@@ -169,6 +192,7 @@ fun MoreSheet(
                                 DropdownMenuItem(text = { Text("Move up") }, onClick = { vm.move(f, -1); m = false })
                                 DropdownMenuItem(text = { Text("Move down") }, onClick = { vm.move(f, 1); m = false })
                                 DropdownMenuItem(text = { Text("Rename") }, onClick = { m = false; onEdit(f) })
+                                DropdownMenuItem(text = { Text("Export") }, onClick = { m = false; onExport(setOf(f.id), emptySet()) })
                                 if (!sub) DropdownMenuItem(text = { Text("Add folder inside") }, onClick = { m = false; onNew(f.id) })
                                 listOf("MOSAIC" to "Mosaic", "TILES" to "Tiles", "LIST" to "List", "COMPACT" to "Compact").forEach { g ->
                                     DropdownMenuItem(
@@ -183,7 +207,11 @@ fun MoreSheet(
                 }
             }
             Spacer(Modifier.height(12.dp))
-            Button(onClick = { onNew(null) }) { Text("+ Topic") }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = { onNew(null) }) { Text("+ Topic") }
+                OutlinedButton(onClick = onImport) { Text("Import") }
+                OutlinedButton(onClick = { onExport(folders.map { it.id }.toSet(), notes.map { it.id }.toSet()) }) { Text("Export all") }
+            }
         }
     }
     del?.let { f ->
@@ -247,7 +275,7 @@ fun PhotoViewer(paths: List<String>, start: Int, onClose: () -> Unit) {
                         .graphicsLayer { scaleX = scale; scaleY = scale; translationX = off.x; translationY = off.y }
                 )
             }
-            Row(Modifier.fillMaxWidth().statusBarsPadding().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(Modifier.fillMaxWidth().topInset().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Close", tint = Color.White) }
                 Spacer(Modifier.weight(1f))
                 Text("${pager.currentPage + 1} / ${paths.size}", color = Color.White, modifier = Modifier.padding(end = 12.dp))
@@ -282,6 +310,15 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
     var confirm by remember { mutableStateOf(false) }
     var pm by remember { mutableStateOf(false) }
     var viewer by remember { mutableStateOf<Int?>(null) }
+    var mv by remember { mutableStateOf(false) }
+    val off = remember { Animatable(0f) }
+    val wpx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
+    val biv = remember { BringIntoViewRequester() }
+    var tfv by remember { mutableStateOf(TextFieldValue(init.body)) }
+    var lay by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var bodyFocus by remember { mutableStateOf(false) }
+    val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val clipboard = LocalClipboardManager.current
     var manage by remember { mutableStateOf(false) }
 
     // Autosave 450ms after the last change.
@@ -295,6 +332,16 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
     LaunchedEffect(Unit) {
         if (existing == null && !req.list) { delay(230); if (req.quick) bodyFr.requestFocus() else titleFr.requestFocus() }
     }
+    // keep the text field in sync when the body changes from outside (sectionize / unsection)
+    LaunchedEffect(d.body) { if (tfv.text != d.body) tfv = TextFieldValue(d.body, TextRange(d.body.length)) }
+    // auto-scroll so the caret never hides under the keyboard
+    LaunchedEffect(tfv.selection, tfv.text, lay, imeOpen, bodyFocus) {
+        val l = lay ?: return@LaunchedEffect
+        if (!bodyFocus || !tfv.selection.collapsed || tfv.selection.end > l.layoutInput.text.length) return@LaunchedEffect
+        delay(40)
+        val r = l.getCursorRect(tfv.selection.end)
+        biv.bringIntoView(Rect(r.left, r.top - 16f, r.right + 1f, r.bottom + 64f))
+    }
     fun close() {
         scope.launch {
             if (d.isBlankNote()) { if (id != 0L) vm.delete(d.copy(id = id)) }
@@ -302,7 +349,12 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
             onClose()
         }
     }
-    BackHandler { close() }
+    fun slideClose() { scope.launch { off.animateTo(wpx, tween(220)); close() } }
+    fun sectionize() {
+        if (d.isList || d.body.isBlank()) return
+        d = d.copy(sections = (d.sectionList() + d.body.trim('\n')).toSectionJson(), body = "")
+    }
+    BackHandler { slideClose() }
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(20)) { uris ->
         if (uris.isNotEmpty()) scope.launch {
@@ -314,28 +366,40 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
     val bg = if (d.colorIdx == 0) cs.background else NoteTints[d.colorIdx].copy(alpha = .10f).compositeOver(cs.background)
     val folderLabel = (folders.firstOrNull { it.id == d.folderId }?.let { f -> if (f.parentId == null) f.name else (folders.firstOrNull { it.id == f.parentId }?.name ?: "") + " › " + f.name } ?: "Inbox") + " ▾"
 
-    Column(Modifier.fillMaxSize().background(bg).statusBarsPadding().navigationBarsPadding().imePadding()) {
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { close() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
-            Spacer(Modifier.weight(1f))
-            Box {
-                Pill(folderLabel, false) { fm = true }
-                DropdownMenu(expanded = fm, onDismissRequest = { fm = false }) {
-                    DropdownMenuItem(text = { Text("Inbox") }, onClick = { d = d.copy(folderId = null); fm = false })
-                    folders.filter { it.parentId == null }.flatMap { t -> listOf(t) + folders.filter { it.parentId == t.id } }.forEach { f ->
-                        DropdownMenuItem(
-                            text = { Text((if (f.parentId != null) "    ↳ " else "") + f.name) },
-                            onClick = { d = d.copy(folderId = f.id); fm = false }
-                        )
-                    }
-                }
+    Column(
+        Modifier.fillMaxSize()
+            .offset { IntOffset(off.value.roundToInt(), 0) }
+            .pointerInput(Unit) {
+                var total = 0f
+                detectHorizontalDragGestures(
+                    onDragStart = { total = 0f },
+                    onHorizontalDrag = { change, dx ->
+                        val nt = (total + dx).coerceAtLeast(0f)
+                        if (nt > 0f || total > 0f) {
+                            total = nt
+                            change.consume()
+                            scope.launch { off.snapTo(total) }
+                        }
+                    },
+                    onDragEnd = {
+                        if (total > wpx * .28f) slideClose()
+                        else scope.launch { off.animateTo(0f, spring(dampingRatio = .7f, stiffness = 500f)) }
+                    },
+                    onDragCancel = { scope.launch { off.animateTo(0f) } }
+                )
             }
+            .background(bg).topInset().navigationBarsPadding().imePadding()
+    ) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = { slideClose() }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+            Spacer(Modifier.weight(1f))
             IconButton(onClick = { d = d.copy(pinned = !d.pinned) }) {
                 Icon(if (d.pinned) Icons.Filled.PushPin else Icons.Outlined.PushPin, "Pin", tint = if (d.pinned) cs.primary else cs.onBackground)
             }
             Box {
                 IconButton(onClick = { mm = true }) { Icon(Icons.Filled.MoreVert, "More") }
                 DropdownMenu(expanded = mm, onDismissRequest = { mm = false }) {
+                    DropdownMenuItem(text = { Text("Move to…") }, onClick = { mm = false; mv = true })
                     DropdownMenuItem(
                         text = { Text("Delete note") }, leadingIcon = { Icon(Icons.Filled.Delete, null) },
                         onClick = { mm = false; confirm = true }
@@ -385,10 +449,37 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
             if (d.isList) {
                 Checklist(d.body) { d = d.copy(body = it) }
             } else {
-                Field(
-                    d.body, { d = d.copy(body = it) }, "Write…",
-                    TextStyle(color = cs.onBackground, fontSize = 17.sp, lineHeight = 26.sp),
-                    Modifier.fillMaxWidth().heightIn(min = 320.dp).focusRequester(bodyFr)
+                val secs = d.sectionList()
+                secs.forEachIndexed { i, t ->
+                    SectionBox(
+                        t, i,
+                        onCopy = { clipboard.setText(AnnotatedString(t)) },
+                        onUnsection = {
+                            d = d.copy(
+                                sections = secs.filterIndexed { k, _ -> k != i }.toSectionJson(),
+                                body = t + (if (d.body.isBlank()) "" else "\n\n" + d.body)
+                            )
+                        },
+                        onDelete = { d = d.copy(sections = secs.filterIndexed { k, _ -> k != i }.toSectionJson()) }
+                    )
+                }
+                val st = TextStyle(color = cs.onBackground, fontSize = 17.sp, lineHeight = 26.sp)
+                BasicTextField(
+                    value = tfv,
+                    onValueChange = { tfv = it; if (it.text != d.body) d = d.copy(body = it.text) },
+                    textStyle = st, cursorBrush = SolidColor(cs.primary),
+                    onTextLayout = { lay = it },
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp)
+                        .focusRequester(bodyFr).bringIntoViewRequester(biv).onFocusChanged { bodyFocus = it.isFocused },
+                    decorationBox = { inner ->
+                        Box {
+                            if (tfv.text.isEmpty()) Text(
+                                if (secs.isEmpty()) "Write…" else "Continue…",
+                                style = st.copy(color = cs.onSurfaceVariant.copy(alpha = .6f))
+                            )
+                            inner()
+                        }
+                    }
                 )
             }
         }
@@ -402,6 +493,14 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
             }
             IconButton(onClick = { d = toggleList(d) }) {
                 Icon(Icons.Filled.CheckBox, "Checklist", tint = if (d.isList) cs.primary else cs.onBackground)
+            }
+            if (!d.isList) {
+                IconButton(onClick = { sectionize() }, enabled = d.body.isNotBlank()) {
+                    Icon(
+                        Icons.Filled.ViewAgenda, "Sectionize",
+                        tint = if (d.body.isNotBlank()) cs.onBackground else cs.onSurfaceVariant.copy(alpha = .4f)
+                    )
+                }
             }
             if (d.imageList.isNotEmpty()) {
                 Box {
@@ -422,6 +521,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
         }
     }
 
+    if (mv) MoveDialog(folders, { id -> d = d.copy(folderId = id); mv = false }, { mv = false })
     viewer?.let { v -> PhotoViewer(d.imageList, v) { viewer = null } }
 
     if (confirm) {
@@ -457,7 +557,6 @@ fun Checklist(body: String, onBody: (String) -> Unit) {
                     BasicTextField(
                         value = item.text,
                         onValueChange = { t -> onBody(items.toMutableList().also { it[i] = item.copy(text = t.replace("\n", "")) }.toBody()) },
-                        singleLine = true,
                         textStyle = TextStyle(
                             color = if (item.done) cs.onSurfaceVariant else cs.onBackground, fontSize = 17.sp,
                             textDecoration = if (item.done) TextDecoration.LineThrough else TextDecoration.None
@@ -479,4 +578,61 @@ fun Checklist(body: String, onBody: (String) -> Unit) {
         }
         TextButton(onClick = { onBody((items + CItem(false, "")).toBody()); focus = items.size }) { Text("+ Add item") }
     }
+}
+
+
+// =====================================================================
+//  Sectionized box · Move dialog
+// =====================================================================
+@Composable
+fun SectionBox(text: String, index: Int, onCopy: () -> Unit, onUnsection: () -> Unit, onDelete: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    var m by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(14.dp)
+    Column(
+        Modifier.fillMaxWidth().clip(shape).background(cs.onBackground.copy(alpha = .06f))
+            .border(1.dp, cs.outline.copy(alpha = .55f), shape)
+            .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = 12.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("SECTION " + (index + 1), fontSize = 11.sp, letterSpacing = .8.sp, color = cs.onSurfaceVariant)
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = onCopy) { Icon(Icons.Filled.ContentCopy, "Copy section", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp)) }
+            Box {
+                IconButton(onClick = { m = true }) { Icon(Icons.Filled.MoreVert, null, tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp)) }
+                DropdownMenu(expanded = m, onDismissRequest = { m = false }) {
+                    DropdownMenuItem(text = { Text("Edit (unsection)") }, onClick = { m = false; onUnsection() })
+                    DropdownMenuItem(text = { Text("Delete section") }, onClick = { m = false; onDelete() })
+                }
+            }
+        }
+        SelectionContainer {
+            Text(text, fontSize = 16.sp, lineHeight = 24.sp, color = cs.onBackground, modifier = Modifier.padding(end = 10.dp))
+        }
+    }
+}
+
+@Composable
+fun MoveDialog(folders: List<Folder>, onPick: (Long?) -> Unit, onDismiss: () -> Unit) {
+    val rows = folders.filter { it.parentId == null }.flatMap { t -> listOf(t) + folders.filter { it.parentId == t.id } }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Move to") },
+        text = {
+            LazyColumn(Modifier.heightIn(max = 360.dp)) {
+                item { Text("Inbox", Modifier.fillMaxWidth().clickable { onPick(null) }.padding(vertical = 12.dp), fontSize = 16.sp) }
+                items(rows.size) { i ->
+                    val f = rows[i]
+                    Text(
+                        f.name,
+                        Modifier.fillMaxWidth().clickable { onPick(f.id) }
+                            .padding(start = if (f.parentId != null) 20.dp else 0.dp, top = 12.dp, bottom = 12.dp),
+                        fontSize = 16.sp, fontWeight = if (f.parentId == null) FontWeight.Medium else FontWeight.Normal
+                    )
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
 }

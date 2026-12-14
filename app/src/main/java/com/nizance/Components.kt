@@ -1,6 +1,28 @@
 package com.nizance
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.FilterList
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathOperation
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -55,16 +77,33 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** Springy press feedback — makes every tap feel physical and instant (no double-tap delay). */
+/** Springy press feedback; optional long-press (used for multi-select). */
 @Composable
-fun Modifier.bounceClick(onClick: () -> Unit): Modifier {
+fun Modifier.bounceClick(onLong: (() -> Unit)? = null, onClick: () -> Unit): Modifier {
     var pressed by remember { mutableStateOf(false) }
     val sc by animateFloatAsState(if (pressed) .955f else 1f, spring(dampingRatio = .55f, stiffness = 700f), label = "press")
     val cb by rememberUpdatedState(onClick)
+    val lg by rememberUpdatedState(onLong)
+    val hap = LocalHapticFeedback.current
     return this.graphicsLayer { scaleX = sc; scaleY = sc }.pointerInput(Unit) {
-        detectTapGestures(onPress = { pressed = true; tryAwaitRelease(); pressed = false }, onTap = { cb() })
+        detectTapGestures(
+            onPress = { pressed = true; tryAwaitRelease(); pressed = false },
+            onLongPress = { if (lg != null) { hap.performHapticFeedback(HapticFeedbackType.LongPress); lg?.invoke() } },
+            onTap = { cb() }
+        )
     }
 }
+
+/** Top padding that stays correct with the status bar hidden (keeps clear of the camera cutout). */
+@Composable
+fun Modifier.topInset(): Modifier =
+    this.windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top)).padding(top = 8.dp)
+
+class SelCtl(val notes: List<Long>, val folders: List<Long>, val toggleNote: (Long) -> Unit, val toggleFolder: (Long) -> Unit) {
+    val active: Boolean get() = notes.isNotEmpty() || folders.isNotEmpty()
+}
+
+val LocalSel = compositionLocalOf { SelCtl(emptyList(), emptyList(), {}, {}) }
 
 private val dateFmt = SimpleDateFormat("d MMM", Locale.getDefault())
 fun fmt(ms: Long): String = dateFmt.format(Date(ms))
@@ -74,7 +113,7 @@ fun Pill(text: String, selected: Boolean, onClick: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val shape = RoundedCornerShape(50)
     Box(
-        Modifier.bounceClick(onClick).clip(shape)
+        Modifier.bounceClick(onClick = onClick).clip(shape)
             .background(if (selected) cs.primary.copy(alpha = .20f) else cs.surface.copy(alpha = .7f))
             .border(1.dp, if (selected) cs.primary.copy(alpha = .6f) else cs.outline.copy(alpha = .3f), shape)
             .padding(horizontal = 14.dp, vertical = 8.dp)
@@ -172,28 +211,51 @@ fun Collage(
 private fun preview(n: Note): String =
     if (n.isList) n.body.toItems().filter { it.text.isNotBlank() }.take(8)
         .joinToString("\n") { (if (it.done) "☑ " else "☐ ") + it.text }
-    else n.body.trim().take(400)
+    else (n.sectionList() + n.body).joinToString("\n").trim().take(400)
 
 @Composable
 fun NoteCard(n: Note, mode: String, big: Boolean, onClick: () -> Unit) {
+    val sel = LocalSel.current
+    val on = sel.notes.contains(n.id)
+    Box(Modifier.fillMaxWidth()) {
+        NoteCardInner(n, mode, big, on, { if (sel.active) sel.toggleNote(n.id) else onClick() }, { sel.toggleNote(n.id) })
+        if (on) SelBadge(Modifier.align(Alignment.TopEnd).padding(10.dp))
+    }
+}
+
+@Composable
+fun SelBadge(modifier: Modifier) {
     val cs = MaterialTheme.colorScheme
+    Box(modifier.size(22.dp).clip(CircleShape).background(cs.primary), contentAlignment = Alignment.Center) {
+        Icon(Icons.Filled.Check, null, tint = cs.onPrimary, modifier = Modifier.size(14.dp))
+    }
+}
+
+@Composable
+private fun NoteCardInner(n: Note, mode: String, big: Boolean, selected: Boolean, onClick: () -> Unit, onLong: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val look = LocalLook.current
     val tint = NoteTints[n.colorIdx.coerceIn(0, NoteTints.lastIndex)]
-    val base = if (n.colorIdx == 0) cs.surface.copy(alpha = LocalLook.current.glass) else tint.copy(alpha = .17f).compositeOver(cs.surface)
-    val shape = RoundedCornerShape(LocalLook.current.radius)
+    val base = if (n.colorIdx == 0) cs.surface.copy(alpha = look.glass) else tint.copy(alpha = .17f).compositeOver(cs.surface)
+    val shape = RoundedCornerShape(look.radius)
     val imgs = n.imageList
     val compact = mode == "COMPACT"
     val tiles = mode == "TILES" && !big
+    val edge = if (selected) cs.primary else (if (n.colorIdx == 0) cs.outline else tint).copy(alpha = .28f)
     Column(
-        Modifier.fillMaxWidth().bounceClick(onClick)
+        Modifier.fillMaxWidth().bounceClick(onLong = onLong, onClick = onClick)
             .then(if (tiles) Modifier.height(190.dp) else Modifier)
             .clip(shape).background(base)
-            .border(1.dp, (if (n.colorIdx == 0) cs.outline else tint).copy(alpha = .28f), shape)
+            .border(if (selected) 2.dp else 1.dp, edge, shape)
     ) {
         if (imgs.isNotEmpty() && !compact) {
-            val h = if (big) 150.dp else if (tiles) 100.dp else if (mode == "LIST") 110.dp else 130.dp
+            val h = if (big) 80.dp else if (tiles) 100.dp else if (mode == "LIST") 110.dp else 130.dp
             Collage(imgs, n.photoMode, 4, Modifier.fillMaxWidth().height(h).padding(6.dp))
         }
-        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(
+            Modifier.padding(horizontal = 14.dp, vertical = if (big) 10.dp else 14.dp),
+            verticalArrangement = Arrangement.spacedBy(if (big) 3.dp else 6.dp)
+        ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (n.shortTitle.isNotBlank()) {
                     Text(
@@ -201,25 +263,99 @@ fun NoteCard(n: Note, mode: String, big: Boolean, onClick: () -> Unit) {
                         fontWeight = FontWeight.SemiBold, letterSpacing = .8.sp, maxLines = 1,
                         modifier = Modifier.weight(1f)
                     )
-                } else androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
+                } else Spacer(Modifier.weight(1f))
                 if (n.pinned) Icon(Icons.Filled.PushPin, null, tint = cs.primary, modifier = Modifier.size(14.dp))
             }
             if (n.title.isNotBlank()) {
                 Text(
                     n.title, fontFamily = titleFont(), fontWeight = FontWeight.Medium, color = cs.onSurface,
-                    fontSize = if (big) 20.sp else if (compact) 14.sp else 17.sp,
-                    maxLines = if (big) 2 else if (tiles) 1 else 2, overflow = TextOverflow.Ellipsis
+                    fontSize = if (big) 17.sp else if (compact) 14.sp else 17.sp,
+                    maxLines = if (big || tiles) 1 else 2, overflow = TextOverflow.Ellipsis
                 )
             }
             val pv = preview(n)
             if (pv.isNotBlank() && !compact && !(tiles && imgs.isNotEmpty())) {
                 Text(
                     pv, color = cs.onSurfaceVariant, fontSize = 13.sp,
-                    maxLines = if (big) 3 else if (tiles) 4 else 6, overflow = TextOverflow.Ellipsis
+                    maxLines = if (big) 2 else if (tiles) 4 else 6, overflow = TextOverflow.Ellipsis
                 )
             }
-            if (!compact) Text(fmt(n.updated), fontSize = 11.sp, color = cs.onSurfaceVariant.copy(alpha = .7f))
+            if (!compact && !big) Text(fmt(n.updated), fontSize = 11.sp, color = cs.onSurfaceVariant.copy(alpha = .7f))
         }
+    }
+}
+
+// ---------- folder look ----------
+
+/** Clean drawn folder: dim back panel with tab + lighter front flap. */
+@Composable
+fun FolderGlyph(modifier: Modifier, tint: Color) {
+    Canvas(modifier) {
+        val w = size.width
+        val h = size.height
+        val r = h * .16f
+        val tab = Path().apply { addRoundRect(RoundRect(0f, 0f, w * .44f, h * .42f, CornerRadius(r))) }
+        val panel = Path().apply { addRoundRect(RoundRect(0f, h * .14f, w, h, CornerRadius(r))) }
+        drawPath(Path.combine(PathOperation.Union, tab, panel), tint.copy(alpha = .42f))
+        drawRoundRect(
+            brush = Brush.verticalGradient(listOf(tint.copy(alpha = .96f), tint.copy(alpha = .72f))),
+            topLeft = Offset(0f, h * .36f), size = Size(w, h * .64f), cornerRadius = CornerRadius(r)
+        )
+    }
+}
+
+@Composable
+fun FolderTile(k: Folder, count: Int, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val look = LocalLook.current
+    val sel = LocalSel.current
+    val on = sel.folders.contains(k.id)
+    val shape = RoundedCornerShape(look.radius)
+    Box(Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.fillMaxWidth()
+                .bounceClick(onLong = { sel.toggleFolder(k.id) }, onClick = { if (sel.active) sel.toggleFolder(k.id) else onClick() })
+                .clip(shape).background(cs.surface.copy(alpha = look.glass))
+                .border(if (on) 2.dp else 1.dp, if (on) cs.primary else cs.outline.copy(alpha = .28f), shape)
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            FolderGlyph(Modifier.size(width = 46.dp, height = 38.dp), cs.primary)
+            Text(k.name, fontFamily = look.font, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurface)
+            Text("$count note" + (if (count == 1) "" else "s"), fontSize = 12.sp, color = cs.onSurfaceVariant)
+        }
+        if (on) SelBadge(Modifier.align(Alignment.TopEnd).padding(10.dp))
+    }
+}
+
+/** Two-column folder tiles (used inside an expanded topic in Menu). */
+@Composable
+fun FolderGrid(kids: List<Folder>, notes: List<Note>, onOpen: (Folder) -> Unit) {
+    if (kids.isEmpty()) return
+    Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        kids.chunked(2).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                row.forEach { k -> Box(Modifier.weight(1f)) { FolderTile(k, notes.count { it.folderId == k.id }) { onOpen(k) } } }
+                if (row.size == 1) Spacer(Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+@Composable
+fun BigTile(text: String, selected: Boolean, modifier: Modifier, filter: Boolean = false, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val look = LocalLook.current
+    val shape = RoundedCornerShape(look.radius)
+    Box(
+        modifier.bounceClick(onClick = onClick).clip(shape)
+            .background(if (selected) cs.primary.copy(alpha = .18f) else cs.surface.copy(alpha = look.glass))
+            .border(if (selected) 1.5.dp else 1.dp, if (selected) cs.primary else cs.outline.copy(alpha = .28f), shape)
+            .padding(12.dp),
+        contentAlignment = Alignment.BottomStart
+    ) {
+        if (filter) Icon(Icons.Filled.FilterList, null, tint = cs.onSurfaceVariant, modifier = Modifier.align(Alignment.TopStart).size(20.dp))
+        Text(text, fontFamily = look.font, fontSize = 16.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
 
