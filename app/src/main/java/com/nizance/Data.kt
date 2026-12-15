@@ -16,6 +16,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import androidx.room.ColumnInfo
 import androidx.room.Dao
 import androidx.room.Database
 import androidx.room.Delete
@@ -71,7 +72,8 @@ data class Note(
     val photoMode: Int = 0,
     val sections: String? = null,   // JSON array of boxed "sectionized" texts
     val created: Long = System.currentTimeMillis(),
-    val updated: Long = System.currentTimeMillis()
+    val updated: Long = System.currentTimeMillis(),
+    @ColumnInfo(defaultValue = "0") val deletedAt: Long = 0   // >0 = in Recently Deleted
 )
 
 val Note.imageList: List<String> get() = images.split('\n').filter { it.isNotBlank() }
@@ -95,7 +97,9 @@ fun Note.isBlankNote(): Boolean =
 @Dao
 interface NoteDao {
     @Query("SELECT * FROM folders ORDER BY sort, id") fun folders(): Flow<List<Folder>>
-    @Query("SELECT * FROM notes ORDER BY pinned DESC, updated DESC") fun notes(): Flow<List<Note>>
+    @Query("SELECT * FROM notes WHERE deletedAt = 0 ORDER BY pinned DESC, updated DESC") fun notes(): Flow<List<Note>>
+    @Query("SELECT * FROM notes WHERE deletedAt > 0 ORDER BY deletedAt DESC") fun bin(): Flow<List<Note>>
+    @Query("SELECT * FROM notes WHERE deletedAt > 0 ORDER BY deletedAt DESC") suspend fun binList(): List<Note>
     @Insert suspend fun insertFolder(f: Folder): Long
     @Update suspend fun updateFolder(f: Folder)
     @Delete suspend fun deleteFolder(f: Folder)
@@ -116,28 +120,50 @@ val MIG_2_3 = object : Migration(2, 3) {
     }
 }
 
-fun Note.sectionList(): List<String> = try {
+val MIG_3_4 = object : Migration(3, 4) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE notes ADD COLUMN deletedAt INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+/** A boxed "sectionized" block inside a note. */
+data class Sec(val name: String, val text: String, val created: Long)
+
+fun Note.secs(): List<Sec> = try {
     val a = JSONArray(sections ?: "[]")
-    List(a.length()) { a.getString(it) }
+    List(a.length()) { i ->
+        val o = a.get(i)
+        if (o is JSONObject) Sec(o.optString("n"), o.optString("t"), o.optLong("c")) else Sec("", o.toString(), 0L)
+    }
 } catch (e: Exception) {
     emptyList()
 }
 
-fun List<String>.toSectionJson(): String? = if (isEmpty()) null else JSONArray(this).toString()
+fun Note.sectionList(): List<String> = secs().map { it.text }
+
+fun List<Sec>.toSectionJson(): String? {
+    if (isEmpty()) return null
+    val a = JSONArray()
+    forEach { a.put(JSONObject().put("n", it.name).put("t", it.text).put("c", it.created)) }
+    return a.toString()
+}
+
+/** Pro mode tasks. kind = PRIOR (to-do list) | PROIER (long-term goal with minor goals). */
+data class TaskList(val id: Long, val topic: Long, val kind: String, val title: String, val items: List<CItem>, val target: Long)
 
 fun thumbOf(p: String): String {
     val t = p.removeSuffix(".jpg") + "_t.jpg"
     return if (File(t).exists()) t else p
 }
 
-@Database(entities = [Folder::class, Note::class], version = 3, exportSchema = false)
+@Database(entities = [Folder::class, Note::class], version = 4, exportSchema = false)
 abstract class Db : RoomDatabase() {
     abstract fun dao(): NoteDao
 
     companion object {
         @Volatile private var inst: Db? = null
         fun get(c: Context): Db = inst ?: synchronized(this) {
-            inst ?: Room.databaseBuilder(c.applicationContext, Db::class.java, "nizance.db").addMigrations(MIG_1_2, MIG_2_3).build().also { inst = it }
+            inst ?: Room.databaseBuilder(c.applicationContext, Db::class.java, "nizance.db").addMigrations(MIG_1_2, MIG_2_3, MIG_3_4).build().also { inst = it }
         }
     }
 }
@@ -148,6 +174,7 @@ class VM(app: Application) : AndroidViewModel(app) {
 
     val folders = dao.folders().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
     val notes = dao.notes().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
+    val bin = dao.bin().stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     /** The last note you opened/edited — powers the "back to last note" icon. */
     var lastNoteId by mutableLongStateOf(prefs.getLong("last", -1L))
@@ -248,6 +275,81 @@ class VM(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---------- Recently Deleted (keeps the 10 newest) ----------
+    private fun wipeFiles(n: Note) {
+        n.imageList.forEach { File(it).delete(); File(it.removeSuffix(".jpg") + "_t.jpg").delete() }
+    }
+
+    fun trash(ids: Collection<Long>) {
+        viewModelScope.launch {
+            val now = System.currentTimeMillis()
+            notes.value.filter { ids.contains(it.id) }.forEach {
+                dao.upsertNote(it.copy(deletedAt = now))
+                if (lastNoteId == it.id) markLast(-1L)
+            }
+            val b = dao.binList()
+            if (b.size > 10) b.drop(10).forEach { wipeFiles(it); dao.deleteNote(it) }
+        }
+    }
+
+    fun restore(ids: Collection<Long>) {
+        viewModelScope.launch {
+            bin.value.filter { ids.contains(it.id) }.forEach { n ->
+                val f = n.folderId
+                val ok = f == null || folders.value.any { it.id == f }
+                dao.upsertNote(n.copy(deletedAt = 0L, folderId = if (ok) f else null))
+            }
+        }
+    }
+
+    fun purge(ids: Collection<Long>) {
+        viewModelScope.launch {
+            bin.value.filter { ids.contains(it.id) }.forEach { wipeFiles(it); dao.deleteNote(it) }
+        }
+    }
+
+    // ---------- Pro mode tasks (kept in prefs as JSON) ----------
+    val tasks = mutableStateListOf<TaskList>()
+    var pro by mutableStateOf(false)
+
+    init {
+        try {
+            val a = JSONArray(prefs.getString("tasks", "[]"))
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                val ia = o.getJSONArray("items")
+                val its = List(ia.length()) { k -> val x = ia.getJSONObject(k); CItem(x.getBoolean("d"), x.getString("t")) }
+                tasks.add(TaskList(o.getLong("id"), o.getLong("topic"), o.getString("kind"), o.getString("title"), its, o.optLong("target")))
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun persistTasks() {
+        val a = JSONArray()
+        tasks.forEach { t ->
+            val ia = JSONArray()
+            t.items.forEach { ia.put(JSONObject().put("t", it.text).put("d", it.done)) }
+            a.put(JSONObject().put("id", t.id).put("topic", t.topic).put("kind", t.kind).put("title", t.title).put("target", t.target).put("items", ia))
+        }
+        prefs.edit().putString("tasks", a.toString()).apply()
+    }
+
+    fun addTask(topic: Long, kind: String) {
+        tasks.add(TaskList(System.currentTimeMillis(), topic, kind, "", listOf(CItem(false, "")), 0L))
+        persistTasks()
+    }
+
+    fun updateTask(t: TaskList) {
+        val i = tasks.indexOfFirst { it.id == t.id }
+        if (i >= 0) { tasks[i] = t; persistTasks() }
+    }
+
+    fun deleteTask(id: Long) {
+        tasks.removeAll { it.id == id }
+        persistTasks()
+    }
+
     // ---------- multi-select ----------
     val selNotes = mutableStateListOf<Long>()
     val selFolders = mutableStateListOf<Long>()
@@ -274,12 +376,8 @@ class VM(app: Application) : AndroidViewModel(app) {
         val ns = selNotes.toList()
         val fs = selFolders.toList()
         clearSel()
+        trash(ns)
         viewModelScope.launch {
-            notes.value.filter { ns.contains(it.id) }.forEach { n ->
-                dao.deleteNote(n)
-                n.imageList.forEach { File(it).delete(); File(it.removeSuffix(".jpg") + "_t.jpg").delete() }
-                if (lastNoteId == n.id) markLast(-1L)
-            }
             fs.forEach { fid ->
                 val f = folders.value.firstOrNull { it.id == fid }
                 if (f != null) (folders.value.filter { it.parentId == fid } + f).forEach { dao.orphan(it.id); dao.deleteFolder(it) }
@@ -323,7 +421,7 @@ class VM(app: Application) : AndroidViewModel(app) {
             return JSONObject().put("title", n.title).put("shortTitle", n.shortTitle).put("body", n.body)
                 .put("isList", n.isList).put("pinned", n.pinned).put("color", n.colorIdx).put("photoMode", n.photoMode)
                 .put("created", n.created).put("updated", n.updated)
-                .put("sections", JSONArray(n.sectionList())).put("images", imgs)
+                .put("sections", JSONArray(n.sections ?: "[]")).put("images", imgs)
         }
         fun notesIn(fid: Long?): JSONArray {
             val a = JSONArray()
@@ -435,10 +533,10 @@ class VM(app: Application) : AndroidViewModel(app) {
                 if (im != null) {
                     for (k in 0 until im.length()) { imgMap[im.getString(k)]?.let { paths.add(it) } }
                 }
-                val sec = ArrayList<String>()
+                val sec = ArrayList<Sec>()
                 val sa = o.optJSONArray("sections")
                 if (sa != null) {
-                    for (k in 0 until sa.length()) { sec.add(sa.getString(k)) }
+                    for (k in 0 until sa.length()) { val so = sa.get(k); sec.add(if (so is JSONObject) Sec(so.optString("n"), so.optString("t"), so.optLong("c")) else Sec("", so.toString(), 0L)) }
                 }
                 dao.upsertNote(
                     Note(

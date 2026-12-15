@@ -1,6 +1,12 @@
 package com.nizance
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.key
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
@@ -94,10 +100,13 @@ fun Modifier.bounceClick(onLong: (() -> Unit)? = null, onClick: () -> Unit): Mod
     }
 }
 
-/** Top padding that stays correct with the status bar hidden (keeps clear of the camera cutout). */
+/** Top padding: only ~30% of the camera-cutout/status inset so top bars sit high on a notched screen. */
 @Composable
-fun Modifier.topInset(): Modifier =
-    this.windowInsetsPadding(WindowInsets.statusBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top)).padding(top = 8.dp)
+fun Modifier.topInset(): Modifier {
+    val d = LocalDensity.current
+    val raw = with(d) { WindowInsets.statusBars.union(WindowInsets.displayCutout).getTop(d).toDp() }
+    return this.padding(top = raw * 0.3f + 2.dp)
+}
 
 class SelCtl(val notes: List<Long>, val folders: List<Long>, val toggleNote: (Long) -> Unit, val toggleFolder: (Long) -> Unit) {
     val active: Boolean get() = notes.isNotEmpty() || folders.isNotEmpty()
@@ -359,27 +368,43 @@ fun BigTile(text: String, selected: Boolean, modifier: Modifier, filter: Boolean
     }
 }
 
-/** Pinned notes go full-width + big at the top; the rest flow as a mosaic. */
+/**
+ * Mosaic list. Pinned notes first (full width, short), then notes dealt into columns.
+ * Built on LazyColumn (the staggered grid was crash-prone when notes re-sorted after an autosave).
+ */
 @Composable
-fun NoteGrid(notes: List<Note>, mode: String, onOpen: (Note) -> Unit) {
-    val cols = when (mode) {
-        "LIST" -> 1
-        "COMPACT" -> 3
-        else -> 2
-    }
-    LazyVerticalStaggeredGrid(
-        columns = StaggeredGridCells.Fixed(cols),
-        modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 130.dp),
-        verticalItemSpacing = 10.dp,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
+fun NoteGrid(
+    notes: List<Note>, mode: String, onOpen: (Note) -> Unit, modifier: Modifier = Modifier.fillMaxSize(),
+    state: LazyListState = rememberLazyListState(),
+    tiles: List<Folder> = emptyList(), tileCount: (Folder) -> Int = { 0 }, onTile: (Folder) -> Unit = {}
+) {
+    val cols = colsFor(mode)
+    val big = if (cols == 2) notes.filter { it.pinned } else emptyList()
+    val rest = notes.filter { n -> big.none { it.id == n.id } }
+    val chunks = rest.chunked(cols * 3)
+    val rows = tiles.chunked(cols)
+    LazyColumn(
+        modifier, state = state,
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 150.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        items(
-            items = notes,
-            key = { it.id },
-            span = { if (it.pinned && cols == 2) StaggeredGridItemSpan.FullLine else StaggeredGridItemSpan.SingleLane }
-        ) { n ->
-            NoteCard(n, mode, n.pinned && cols == 2) { onOpen(n) }
+        items(rows.size, key = { "t$it" }) { ri ->
+            val row = rows[ri]
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                row.forEach { k -> Box(Modifier.weight(1f)) { FolderTile(k, tileCount(k)) { onTile(k) } } }
+                repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
+        items(big.size, key = { "p" + big[it].id }) { i -> NoteCard(big[i], mode, true) { onOpen(big[i]) } }
+        items(chunks.size, key = { "c$it" }) { ci ->
+            val ch = chunks[ci]
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                repeat(cols) { c ->
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        ch.filterIndexed { i, _ -> i % cols == c }.forEach { n -> key(n.id) { NoteCard(n, mode, false) { onOpen(n) } } }
+                    }
+                }
+            }
         }
     }
 }
