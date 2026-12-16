@@ -548,7 +548,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
                 )
             }
         }
-        AnimatedVisibility(
+        androidx.compose.animation.AnimatedVisibility(
             visible = scroll.canScrollForward && !imeOpen,
             modifier = Modifier.align(Alignment.BottomStart).padding(start = 16.dp, bottom = 12.dp),
             enter = fadeIn(tween(160)), exit = fadeOut(tween(120))
