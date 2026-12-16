@@ -331,7 +331,7 @@ class VM(app: Application) : AndroidViewModel(app) {
     var pro by mutableStateOf(prefs.getBoolean("pro", false))
         private set
 
-    fun setPro(v: Boolean) {
+    fun updatePro(v: Boolean) {
         pro = v
         prefs.edit().putBoolean("pro", v).apply()
     }
@@ -381,8 +381,8 @@ class VM(app: Application) : AndroidViewModel(app) {
         private set
     val editingId: Long = prefs.getLong("editing", 0L)
 
-    fun setPage(p: Int) { page = p; prefs.edit().putInt("page", p).apply() }
-    fun setMenuView(v: Int) { menuView = v; prefs.edit().putInt("menuView", v).apply() }
+    fun updatePage(p: Int) { page = p; prefs.edit().putInt("page", p).apply() }
+    fun updateMenuView(v: Int) { menuView = v; prefs.edit().putInt("menuView", v).apply() }
     fun setEditing(id: Long) { prefs.edit().putLong("editing", id).apply() }
     fun clearEditing(id: Long) { if (prefs.getLong("editing", 0L) == id) prefs.edit().putLong("editing", 0L).apply() }
 

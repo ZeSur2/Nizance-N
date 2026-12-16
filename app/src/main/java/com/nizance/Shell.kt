@@ -176,7 +176,7 @@ fun App(vm: VM) {
     var editHabit by remember { mutableStateOf<Habit?>(null) }
     val pager = rememberPagerState(initialPage = vm.page.coerceIn(0, 2), pageCount = { 3 })
     val page = pager.currentPage
-    LaunchedEffect(page) { vm.setPage(page) }
+    LaunchedEffect(page) { vm.updatePage(page) }
     val deskFolder = folders.firstOrNull { it.id == vm.deskFolder } ?: folders.firstOrNull()
     val glow = Presets[vm.themeIdx.coerceIn(0, Presets.lastIndex)].glow
     val ctx = LocalContext.current
@@ -246,7 +246,7 @@ fun App(vm: VM) {
 
     BackHandler(enabled = editor == null && page != 0) { go(0) }
     BackHandler(enabled = editor == null && vm.selecting) { vm.clearSel() }
-    BackHandler(enabled = editor == null && page == 1 && vm.pro && !vm.selecting) { vm.setPro(false) }
+    BackHandler(enabled = editor == null && page == 1 && vm.pro && !vm.selecting) { vm.updatePro(false) }
     BackHandler(enabled = settingsOpen && editor == null) { settingsOpen = false }
 
     CompositionLocalProvider(LocalSel provides sel) {
@@ -301,7 +301,7 @@ fun App(vm: VM) {
             ) {
                 BottomBar(
                     page, onSel = { go(it) },
-                    onDeskSwipeUp = { if (vm.pro) vm.setPro(false) else { vm.setPro(true); if (page != 1) go(1) } }
+                    onDeskSwipeUp = { if (vm.pro) vm.updatePro(false) else { vm.updatePro(true); if (page != 1) go(1) } }
                 )
             }
 
@@ -551,7 +551,7 @@ fun MenuPane(
 ) {
     val cs = MaterialTheme.colorScheme
     var view by remember { mutableIntStateOf(vm.menuView) }
-    LaunchedEffect(view) { vm.setMenuView(view) }   // 0 topics · 1 inbox · 2 all
+    LaunchedEffect(view) { vm.updateMenuView(view) }   // 0 topics · 1 inbox · 2 all
     var searching by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var topMenu by remember { mutableStateOf(false) }
