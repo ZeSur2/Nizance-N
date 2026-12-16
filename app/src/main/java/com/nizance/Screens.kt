@@ -12,7 +12,22 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.material.icons.filled.DragHandle
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
 import androidx.compose.foundation.gestures.rememberDraggableState
@@ -324,7 +339,10 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
         dragTotal = (dragTotal + dx).coerceAtLeast(0f)
         scope.launch { off.snapTo(dragTotal) }
     }
-    var secMode by remember { mutableIntStateOf(0) }
+    val secMode = d.secMode
+    var dragI by remember { mutableIntStateOf(-1) }
+    var dragOff by remember { mutableFloatStateOf(0f) }
+    val stepPx = with(LocalDensity.current) { (48.dp + 10.dp).toPx() }
     val wpx = with(LocalDensity.current) { LocalConfiguration.current.screenWidthDp.dp.toPx() }
     val biv = remember { BringIntoViewRequester() }
     var tfv by remember { mutableStateOf(TextFieldValue(init.body)) }
@@ -333,35 +351,53 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val clipboard = LocalClipboardManager.current
     var manage by remember { mutableStateOf(false) }
+    val scroll = rememberScrollState()
+    var viewportH by remember { mutableIntStateOf(0) }
+    var fieldTop by remember { mutableIntStateOf(0) }
+    val idNow by rememberUpdatedState(id)
+    LaunchedEffect(id) { if (id > 0L) vm.setEditing(id) }
+    DisposableEffect(Unit) { onDispose { vm.clearEditing(idNow) } }
 
     // Autosave 450ms after the last change.
     LaunchedEffect(d) {
         if (d == saved || d.isBlankNote()) return@LaunchedEffect
         delay(450)
         val snap = d
-        id = withContext(NonCancellable) { vm.save(snap.copy(id = id)) }
-        saved = snap
+        try {
+            val nid = withContext(NonCancellable) { vm.saveSafe(snap.copy(id = id)) }
+            if (nid > 0L) id = nid
+            saved = snap
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+        }
     }
     LaunchedEffect(Unit) {
         if (existing == null && !req.list) { delay(230); if (req.quick) bodyFr.requestFocus() else titleFr.requestFocus() }
     }
     // keep the text field in sync when the body changes from outside (sectionize / unsection)
     LaunchedEffect(d.body) { if (tfv.text != d.body) tfv = TextFieldValue(d.body, TextRange(d.body.length)) }
-    // auto-scroll so the caret never hides under the keyboard
-    LaunchedEffect(tfv.selection, tfv.text, lay, imeOpen, bodyFocus) {
-        val l = lay ?: return@LaunchedEffect
-        if (!bodyFocus || !tfv.selection.collapsed || tfv.selection.end > l.layoutInput.text.length) return@LaunchedEffect
-        delay(40)
-        val r = l.getCursorRect(tfv.selection.end)
+    // auto-scroll so the caret never hides under the keyboard (plain ScrollState maths, fully guarded)
+    LaunchedEffect(tfv.selection, tfv.text, lay, imeOpen, bodyFocus, viewportH) {
         try {
-            biv.bringIntoView(Rect(r.left, r.top - 16f, r.right + 1f, r.bottom + 64f))
+            val l = lay ?: return@LaunchedEffect
+            if (!bodyFocus || !tfv.selection.collapsed || viewportH <= 0) return@LaunchedEffect
+            val end = tfv.selection.end
+            if (end < 0 || end > l.layoutInput.text.length) return@LaunchedEffect
+            delay(60)
+            val r = l.getCursorRect(end)
+            val margin = 56
+            val bottom = fieldTop + r.bottom.toInt() + margin
+            val top = fieldTop + r.top.toInt() - margin
+            if (bottom > scroll.value + viewportH) scroll.animateScrollTo((bottom - viewportH).coerceAtLeast(0))
+            else if (top < scroll.value) scroll.animateScrollTo(top.coerceAtLeast(0))
         } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
         }
     }
     fun close() {
         scope.launch {
             if (d.isBlankNote()) { if (id != 0L) vm.delete(d.copy(id = id)) }
-            else if (d != saved) vm.save(d.copy(id = id))
+            else if (d != saved) vm.saveSafe(d.copy(id = id))
             onClose()
         }
     }
@@ -413,8 +449,9 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
             }
         }
 
+        Box(Modifier.weight(1f)) {
         Column(
-            Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 20.dp),
+            Modifier.fillMaxSize().onSizeChanged { viewportH = it.height }.verticalScroll(scroll).padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             val imgs = d.imageList
@@ -455,30 +492,40 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
                 Checklist(d.body) { d = d.copy(body = it) }
             } else {
                 val secs = d.secs()
+                val sn = secs.size
                 val order = if (secMode == 2) secs.indices.sortedByDescending { secs[it].created } else secs.indices.toList()
+                val tgt = if (dragI >= 0 && sn > 0) (dragI + (dragOff / stepPx).roundToInt()).coerceIn(0, sn - 1) else -1
                 order.forEach { i ->
                     val sc = secs[i]
-                    SectionBox(
-                        sc, i, secMode, canUp = i > 0, canDown = i < secs.size - 1,
-                        onName = { nm -> d = d.copy(sections = secs.mapIndexed { k, x -> if (k == i) x.copy(name = nm) else x }.toSectionJson()) },
-                        onCopy = { clipboard.setText(AnnotatedString(sc.text)) },
-                        onUnsection = {
-                            d = d.copy(
-                                sections = secs.filterIndexed { k, _ -> k != i }.toSectionJson(),
-                                body = sc.text + (if (d.body.isBlank()) "" else "\n\n" + d.body)
-                            )
-                        },
-                        onDelete = { d = d.copy(sections = secs.filterIndexed { k, _ -> k != i }.toSectionJson()) },
-                        onMode = { secMode = it },
-                        onMove = { dir ->
-                            val m = secs.toMutableList()
-                            val j = i + dir
-                            val tmp = m[i]
-                            m[i] = m[j]
-                            m[j] = tmp
-                            d = d.copy(sections = m.toSectionJson())
-                        }
-                    )
+                    val shift = if (dragI < 0 || secMode != 1 || i == dragI) 0 else if (i > dragI && i <= tgt) -1 else if (i < dragI && i >= tgt) 1 else 0
+                    key(sc.created, sc.text) {
+                        SectionBox(
+                            sc, i, secMode, shift, stepPx, dragI == i, dragOff,
+                            onName = { nm -> d = d.copy(sections = secs.mapIndexed { k, x -> if (k == i) x.copy(name = nm) else x }.toSectionJson()) },
+                            onCopy = { clipboard.setText(AnnotatedString(sc.text)) },
+                            onUnsection = {
+                                d = d.copy(
+                                    sections = secs.filterIndexed { k, _ -> k != i }.toSectionJson(),
+                                    body = sc.text + (if (d.body.isBlank()) "" else "\n\n" + d.body)
+                                )
+                            },
+                            onDelete = { d = d.copy(sections = secs.filterIndexed { k, _ -> k != i }.toSectionJson()) },
+                            onMode = { m -> d = d.copy(secMode = m) },
+                            onDragStart = { dragI = i; dragOff = 0f },
+                            onDrag = { dy -> dragOff += dy },
+                            onDragEnd = {
+                                val to = tgt
+                                if (to >= 0 && to != i) {
+                                    val m = secs.toMutableList()
+                                    val moved = m.removeAt(i)
+                                    m.add(to, moved)
+                                    d = d.copy(sections = m.toSectionJson())
+                                }
+                                dragI = -1
+                                dragOff = 0f
+                            }
+                        )
+                    }
                 }
                 val st = TextStyle(color = cs.onBackground, fontSize = 17.sp, lineHeight = 26.sp)
                 BasicTextField(
@@ -487,7 +534,8 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
                     textStyle = st, cursorBrush = SolidColor(cs.primary),
                     onTextLayout = { lay = it },
                     modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp)
-                        .focusRequester(bodyFr).bringIntoViewRequester(biv).onFocusChanged { bodyFocus = it.isFocused },
+                        .focusRequester(bodyFr).onGloballyPositioned { fieldTop = it.positionInParent().y.roundToInt() }
+                        .onFocusChanged { bodyFocus = it.isFocused },
                     decorationBox = { inner ->
                         Box {
                             if (tfv.text.isEmpty()) Text(
@@ -499,6 +547,19 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
                     }
                 )
             }
+        }
+        AnimatedVisibility(
+            visible = scroll.canScrollForward && !imeOpen,
+            modifier = Modifier.align(Alignment.BottomStart).padding(start = 16.dp, bottom = 12.dp),
+            enter = fadeIn(tween(160)), exit = fadeOut(tween(120))
+        ) {
+            Box(
+                Modifier.size(44.dp).shadow(6.dp, CircleShape).clip(CircleShape).background(cs.surface)
+                    .border(1.dp, cs.outline.copy(alpha = .4f), CircleShape)
+                    .bounceClick { scope.launch { scroll.animateScrollTo(scroll.maxValue) } },
+                contentAlignment = Alignment.Center
+            ) { Icon(Icons.Filled.KeyboardArrowDown, "Scroll to bottom") }
+        }
         }
 
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -534,7 +595,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
                 }
             }
             Spacer(Modifier.weight(1f))
-            Text("Edited " + fmt(d.updated), fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(end = 12.dp))
+            Text(fmt(d.updated), fontSize = 11.sp, maxLines = 1, softWrap = false, color = cs.onSurfaceVariant, modifier = Modifier.padding(end = 12.dp))
         }
     }
 
@@ -603,25 +664,36 @@ fun Checklist(body: String, onBody: (String) -> Unit) {
 // =====================================================================
 @Composable
 fun SectionBox(
-    s: Sec, index: Int, mode: Int, canUp: Boolean, canDown: Boolean,
+    s: Sec, index: Int, mode: Int, shift: Int, stepPx: Float, dragging: Boolean, dragOff: Float,
     onName: (String) -> Unit, onCopy: () -> Unit, onUnsection: () -> Unit, onDelete: () -> Unit,
-    onMode: (Int) -> Unit, onMove: (Int) -> Unit
+    onMode: (Int) -> Unit, onDragStart: () -> Unit, onDrag: (Float) -> Unit, onDragEnd: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     var m by remember { mutableStateOf(false) }
     var fm by remember { mutableStateOf(false) }
+    val sh by animateFloatAsState(shift * stepPx, spring(stiffness = 600f), label = "shift")
+    val ds by rememberUpdatedState(onDragStart)
+    val dr by rememberUpdatedState(onDrag)
+    val de by rememberUpdatedState(onDragEnd)
+    val hap = LocalHapticFeedback.current
     val shape = RoundedCornerShape(14.dp)
-    val nameStyle = TextStyle(color = cs.onSurfaceVariant, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, letterSpacing = .8.sp)
+    val mini = mode == 1
+    val nameStyle = TextStyle(color = cs.onBackground, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
     Column(
-        Modifier.fillMaxWidth().clip(shape).background(cs.onBackground.copy(alpha = .06f))
-            .border(1.dp, cs.outline.copy(alpha = .55f), shape)
-            .padding(start = 14.dp, end = 4.dp, top = 2.dp, bottom = if (mode == 1) 2.dp else 12.dp)
+        Modifier.fillMaxWidth()
+            .offset { IntOffset(0, (if (dragging) dragOff else sh).roundToInt()) }
+            .zIndex(if (dragging) 1f else 0f)
+            .then(if (mini) Modifier.height(48.dp) else Modifier)
+            .clip(shape).background(cs.onBackground.copy(alpha = if (dragging) .16f else .08f))
+            .border(1.dp, cs.outline.copy(alpha = .8f), shape)
+            .padding(start = 14.dp, end = 4.dp, top = if (mini) 0.dp else 2.dp, bottom = if (mini) 0.dp else 12.dp),
+        verticalArrangement = if (mini) Arrangement.Center else Arrangement.Top
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Field(s.name, onName, "Section " + (index + 1), nameStyle, Modifier.weight(1f), singleLine = true)
             Box {
                 IconButton(onClick = { fm = true }) {
-                    Icon(Icons.Filled.FilterList, "Section order", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Filled.FilterList, "Section order", tint = cs.onBackground, modifier = Modifier.size(18.dp))
                 }
                 DropdownMenu(expanded = fm, onDismissRequest = { fm = false }) {
                     listOf(0 to "Normal", 1 to "Custom filter", 2 to "New to Old").forEach { p ->
@@ -632,20 +704,26 @@ fun SectionBox(
                     }
                 }
             }
-            if (mode == 1) {
-                IconButton(onClick = { onMove(-1) }, enabled = canUp) {
-                    Icon(Icons.Filled.KeyboardArrowUp, "Move up", tint = cs.onSurfaceVariant.copy(alpha = if (canUp) 1f else .3f))
-                }
-                IconButton(onClick = { onMove(1) }, enabled = canDown) {
-                    Icon(Icons.Filled.KeyboardArrowDown, "Move down", tint = cs.onSurfaceVariant.copy(alpha = if (canDown) 1f else .3f))
-                }
+            if (mini) {
+                // hold the handle, then drag up or down
+                Box(
+                    Modifier.size(44.dp).pointerInput(Unit) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { hap.performHapticFeedback(HapticFeedbackType.LongPress); ds() },
+                            onDrag = { change, amount -> change.consume(); dr(amount.y) },
+                            onDragEnd = { de() },
+                            onDragCancel = { de() }
+                        )
+                    },
+                    contentAlignment = Alignment.Center
+                ) { Icon(Icons.Filled.DragHandle, "Hold and drag to move", tint = cs.onBackground) }
             } else {
                 IconButton(onClick = onCopy) {
-                    Icon(Icons.Filled.ContentCopy, "Copy section", tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Filled.ContentCopy, "Copy section", tint = cs.onBackground, modifier = Modifier.size(18.dp))
                 }
                 Box {
                     IconButton(onClick = { m = true }) {
-                        Icon(Icons.Filled.MoreVert, null, tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Filled.MoreVert, null, tint = cs.onBackground, modifier = Modifier.size(18.dp))
                     }
                     DropdownMenu(expanded = m, onDismissRequest = { m = false }) {
                         DropdownMenuItem(text = { Text("Edit (unsection)") }, onClick = { m = false; onUnsection() })
@@ -654,9 +732,9 @@ fun SectionBox(
                 }
             }
         }
-        if (mode != 1) {
+        if (!mini) {
             SelectionContainer {
-                Text(s.text, fontSize = 16.sp, lineHeight = 24.sp, color = cs.onBackground, modifier = Modifier.padding(end = 10.dp))
+                Text(s.text, fontSize = 17.sp, lineHeight = 26.sp, color = cs.onBackground, modifier = Modifier.padding(end = 10.dp))
             }
         }
     }

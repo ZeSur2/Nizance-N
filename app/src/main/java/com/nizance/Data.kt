@@ -35,6 +35,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -73,7 +75,8 @@ data class Note(
     val sections: String? = null,   // JSON array of boxed "sectionized" texts
     val created: Long = System.currentTimeMillis(),
     val updated: Long = System.currentTimeMillis(),
-    @ColumnInfo(defaultValue = "0") val deletedAt: Long = 0   // >0 = in Recently Deleted
+    @ColumnInfo(defaultValue = "0") val deletedAt: Long = 0,   // >0 = in Recently Deleted
+    @ColumnInfo(defaultValue = "0") val secMode: Int = 0       // sections view: 0 normal, 1 custom, 2 new->old
 )
 
 val Note.imageList: List<String> get() = images.split('\n').filter { it.isNotBlank() }
@@ -126,6 +129,15 @@ val MIG_3_4 = object : Migration(3, 4) {
     }
 }
 
+val MIG_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE notes ADD COLUMN secMode INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
+/** A habit: period WEEK (days 1..7 = Mon..Sun) or MONTH (days = dates 1..31). done = ISO dates. */
+data class Habit(val id: Long, val name: String, val period: String, val days: List<Int>, val done: List<String>)
+
 /** A boxed "sectionized" block inside a note. */
 data class Sec(val name: String, val text: String, val created: Long)
 
@@ -156,14 +168,14 @@ fun thumbOf(p: String): String {
     return if (File(t).exists()) t else p
 }
 
-@Database(entities = [Folder::class, Note::class], version = 4, exportSchema = false)
+@Database(entities = [Folder::class, Note::class], version = 5, exportSchema = false)
 abstract class Db : RoomDatabase() {
     abstract fun dao(): NoteDao
 
     companion object {
         @Volatile private var inst: Db? = null
         fun get(c: Context): Db = inst ?: synchronized(this) {
-            inst ?: Room.databaseBuilder(c.applicationContext, Db::class.java, "nizance.db").addMigrations(MIG_1_2, MIG_2_3, MIG_3_4).build().also { inst = it }
+            inst ?: Room.databaseBuilder(c.applicationContext, Db::class.java, "nizance.db").addMigrations(MIG_1_2, MIG_2_3, MIG_3_4, MIG_4_5).build().also { inst = it }
         }
     }
 }
@@ -214,8 +226,14 @@ class VM(app: Application) : AndroidViewModel(app) {
     }
 
     // ---- Menu: which topic sections are expanded ----
-    val openSections = mutableStateListOf<Long>()
-    fun toggleSection(id: Long) { if (!openSections.remove(id)) openSections.add(id) }
+    val openSections = mutableStateListOf<Long>().also { l ->
+        (prefs.getString("open", "") ?: "").split(',').mapNotNull { it.toLongOrNull() }.forEach { l.add(it) }
+    }
+
+    fun toggleSection(id: Long) {
+        if (!openSections.remove(id)) openSections.add(id)
+        prefs.edit().putString("open", openSections.joinToString(",")).apply()
+    }
 
     init {
         if (!prefs.getBoolean("seeded", false)) {
@@ -310,7 +328,13 @@ class VM(app: Application) : AndroidViewModel(app) {
 
     // ---------- Pro mode tasks (kept in prefs as JSON) ----------
     val tasks = mutableStateListOf<TaskList>()
-    var pro by mutableStateOf(false)
+    var pro by mutableStateOf(prefs.getBoolean("pro", false))
+        private set
+
+    fun setPro(v: Boolean) {
+        pro = v
+        prefs.edit().putBoolean("pro", v).apply()
+    }
 
     init {
         try {
@@ -348,6 +372,81 @@ class VM(app: Application) : AndroidViewModel(app) {
     fun deleteTask(id: Long) {
         tasks.removeAll { it.id == id }
         persistTasks()
+    }
+
+    // ---------- remembered UI state ----------
+    var page by mutableIntStateOf(prefs.getInt("page", 0))
+        private set
+    var menuView by mutableIntStateOf(prefs.getInt("menuView", 0))
+        private set
+    val editingId: Long = prefs.getLong("editing", 0L)
+
+    fun setPage(p: Int) { page = p; prefs.edit().putInt("page", p).apply() }
+    fun setMenuView(v: Int) { menuView = v; prefs.edit().putInt("menuView", v).apply() }
+    fun setEditing(id: Long) { prefs.edit().putLong("editing", id).apply() }
+    fun clearEditing(id: Long) { if (prefs.getLong("editing", 0L) == id) prefs.edit().putLong("editing", 0L).apply() }
+
+    private val saveLock = Mutex()
+
+    /** Serialised, exception-proof save used by autosave: a DB hiccup can never crash the editor. */
+    suspend fun saveSafe(n: Note): Long = saveLock.withLock {
+        try {
+            save(n)
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+            n.id
+        }
+    }
+
+    // ---------- habits (kept in prefs as JSON) ----------
+    val habits = mutableStateListOf<Habit>()
+
+    init {
+        try {
+            val a = JSONArray(prefs.getString("habits", "[]"))
+            for (i in 0 until a.length()) {
+                val o = a.getJSONObject(i)
+                val da = o.getJSONArray("days")
+                val dn = o.getJSONArray("done")
+                habits.add(
+                    Habit(
+                        o.getLong("id"), o.getString("name"), o.getString("period"),
+                        List(da.length()) { da.getInt(it) }, List(dn.length()) { dn.getString(it) }
+                    )
+                )
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun persistHabits() {
+        val a = JSONArray()
+        habits.forEach { h ->
+            a.put(
+                JSONObject().put("id", h.id).put("name", h.name).put("period", h.period)
+                    .put("days", JSONArray(h.days)).put("done", JSONArray(h.done))
+            )
+        }
+        prefs.edit().putString("habits", a.toString()).apply()
+    }
+
+    fun saveHabit(h: Habit) {
+        val i = habits.indexOfFirst { it.id == h.id }
+        if (i >= 0) habits[i] = h else habits.add(h)
+        persistHabits()
+    }
+
+    fun deleteHabit(id: Long) {
+        habits.removeAll { it.id == id }
+        persistHabits()
+    }
+
+    fun toggleHabitDay(id: Long, date: String) {
+        val i = habits.indexOfFirst { it.id == id }
+        if (i < 0) return
+        val h = habits[i]
+        habits[i] = h.copy(done = if (h.done.contains(date)) h.done - date else h.done + date)
+        persistHabits()
     }
 
     // ---------- multi-select ----------
@@ -420,7 +519,7 @@ class VM(app: Application) : AndroidViewModel(app) {
             }
             return JSONObject().put("title", n.title).put("shortTitle", n.shortTitle).put("body", n.body)
                 .put("isList", n.isList).put("pinned", n.pinned).put("color", n.colorIdx).put("photoMode", n.photoMode)
-                .put("created", n.created).put("updated", n.updated)
+                .put("created", n.created).put("updated", n.updated).put("secMode", n.secMode)
                 .put("sections", JSONArray(n.sections ?: "[]")).put("images", imgs)
         }
         fun notesIn(fid: Long?): JSONArray {
@@ -542,7 +641,7 @@ class VM(app: Application) : AndroidViewModel(app) {
                     Note(
                         folderId = fid, title = title, shortTitle = o.optString("shortTitle"), body = body,
                         isList = o.optBoolean("isList"), pinned = o.optBoolean("pinned"), colorIdx = o.optInt("color"),
-                        images = paths.joinToString("\n"), photoMode = o.optInt("photoMode"), sections = sec.toSectionJson(),
+                        images = paths.joinToString("\n"), photoMode = o.optInt("photoMode"), sections = sec.toSectionJson(), secMode = o.optInt("secMode"),
                         created = cr, updated = o.optLong("updated", cr)
                     )
                 )

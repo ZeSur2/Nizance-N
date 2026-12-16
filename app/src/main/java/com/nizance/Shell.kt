@@ -3,12 +3,22 @@
 package com.nizance
 
 import android.app.Activity
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
+import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.platform.LocalClipboardManager
@@ -161,8 +171,12 @@ fun App(vm: VM) {
     var more by remember { mutableStateOf(false) }
     var dlg by remember { mutableStateOf<FolderDlg?>(null) }
     var plus by remember { mutableStateOf(false) }
-    val pager = rememberPagerState(pageCount = { 3 })
+    var settingsOpen by remember { mutableStateOf(false) }
+    var newHabit by remember { mutableStateOf(false) }
+    var editHabit by remember { mutableStateOf<Habit?>(null) }
+    val pager = rememberPagerState(initialPage = vm.page.coerceIn(0, 2), pageCount = { 3 })
     val page = pager.currentPage
+    LaunchedEffect(page) { vm.setPage(page) }
     val deskFolder = folders.firstOrNull { it.id == vm.deskFolder } ?: folders.firstOrNull()
     val glow = Presets[vm.themeIdx.coerceIn(0, Presets.lastIndex)].glow
     val ctx = LocalContext.current
@@ -207,16 +221,33 @@ fun App(vm: VM) {
             val sub = if (f.parentId != null) f.id else -1L
             if (topic != vm.deskFolder || sub != vm.deskSub) vm.setDesk(folder = topic, sub = sub, tag = null)
         }
+        vm.markLast(n.id)
         editor = EditorReq(n.id, n.folderId, false, n.isList)
     }
     fun newNote(list: Boolean) { editor = EditorReq(0L, target, false, list) }
     fun quickNote() { editor = EditorReq(0L, target, true, false) }
-    fun openLast() { notes.firstOrNull { it.id == vm.lastNoteId }?.let { openNote(it) } }
+    // last visited note; if none since a fresh start, the most recently created one
+    fun openLast() {
+        val n = notes.firstOrNull { it.id == vm.lastNoteId } ?: notes.maxByOrNull { it.created }
+        if (n != null) openNote(n)
+    }
     fun go(i: Int) { scope.launch { pager.animateScrollToPage(i) } }
+
+    // if the app was closed while inside a note, come back to that note
+    val startEditing = remember { vm.editingId }
+    var restored by remember { mutableStateOf(false) }
+    LaunchedEffect(notes) {
+        if (!restored && notes.isNotEmpty()) {
+            restored = true
+            val n = notes.firstOrNull { it.id == startEditing }
+            if (startEditing > 0L && n != null) openNote(n)
+        }
+    }
 
     BackHandler(enabled = editor == null && page != 0) { go(0) }
     BackHandler(enabled = editor == null && vm.selecting) { vm.clearSel() }
-    BackHandler(enabled = editor == null && page == 1 && vm.pro && !vm.selecting) { vm.pro = false }
+    BackHandler(enabled = editor == null && page == 1 && vm.pro && !vm.selecting) { vm.setPro(false) }
+    BackHandler(enabled = settingsOpen && editor == null) { settingsOpen = false }
 
     CompositionLocalProvider(LocalSel provides sel) {
     Surface(Modifier.fillMaxSize(), color = cs.background, contentColor = cs.onBackground) {
@@ -240,16 +271,12 @@ fun App(vm: VM) {
                 ) {
                     when (p) {
                         0 -> MenuPane(
-                            vm, folders, notes, notes.any { it.id == vm.lastNoteId },
-                            onLast = { openLast() }, onMore = { more = true }, onSettings = { go(2) },
+                            vm, folders, notes, notes.isNotEmpty(),
+                            onLast = { openLast() }, onMore = { more = true }, onSettings = { settingsOpen = true },
                             onNote = { openNote(it) }, onDesk = { f -> vm.setDesk(folder = f.parentId ?: f.id, sub = if (f.parentId != null) f.id else -1L, tag = null); go(1) }
                         )
                         1 -> DeskPane(vm, folders, notes, deskFolder) { openNote(it) }
-                        else -> SettingsPane(
-                            vm, folders, notes,
-                            onImport = { importLauncher.launch(arrayOf("*/*")) },
-                            onExportAll = { startExport(folders.map { it.id }.toSet(), notes.map { it.id }.toSet()) }
-                        )
+                        else -> HabitsPane(vm) { editHabit = it }
                     }
                 }
             }
@@ -271,17 +298,27 @@ fun App(vm: VM) {
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth()
                     .background(Brush.verticalGradient(listOf(Color.Transparent, cs.background.copy(alpha = .9f))))
                     .padding(top = 26.dp)
-            ) { BottomBar(page) { go(it) } }
+            ) {
+                BottomBar(
+                    page, onSel = { go(it) },
+                    onDeskSwipeUp = { if (vm.pro) vm.setPro(false) else { vm.setPro(true); if (page != 1) go(1) } }
+                )
+            }
 
             // floating + : tap = menu · double-tap = quick note · swipe left = last note
             if (!vm.selecting) Fab(
                 Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 18.dp, bottom = 74.dp),
                 onTap = { plus = true },
-                onSwipeUp = { plus = false; if (page == 1 && vm.pro) vm.addTask(deskFolder?.id ?: 0L, "PRIOR") else quickNote() },
+                onSwipeUp = { plus = false; if (page == 1 && vm.pro) vm.addTask(deskFolder?.id ?: 0L, "PRIOR") else if (page == 2) { newHabit = true } else quickNote() },
                 onSwipeLeft = { plus = false; openLast() }
             ) {
                 DropdownMenu(expanded = plus, onDismissRequest = { plus = false }) {
-                    if (page == 1 && vm.pro) {
+                    if (page == 2) {
+                        DropdownMenuItem(
+                            text = { Text("New habit") }, leadingIcon = { Icon(Icons.Filled.Add, null) },
+                            onClick = { plus = false; newHabit = true }
+                        )
+                    } else if (page == 1 && vm.pro) {
                         DropdownMenuItem(
                             text = { Text("New Prior") }, leadingIcon = { Icon(Icons.Filled.CheckBox, null) },
                             onClick = { plus = false; vm.addTask(deskFolder?.id ?: 0L, "PRIOR") }
@@ -306,6 +343,27 @@ fun App(vm: VM) {
                         )
                     }
                     }
+                }
+            }
+
+            AnimatedVisibility(
+                visible = settingsOpen,
+                enter = slideInHorizontally(tween(240)) { it } + fadeIn(tween(160)),
+                exit = slideOutHorizontally(tween(200)) { it } + fadeOut(tween(120))
+            ) {
+                Column(Modifier.fillMaxSize().background(cs.background)) {
+                    Row(
+                        Modifier.fillMaxWidth().topInset().height(56.dp).padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = { settingsOpen = false }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
+                        Text("Settings", fontFamily = titleFont(), fontSize = 22.sp, fontWeight = FontWeight.Medium)
+                    }
+                    SettingsPane(
+                        vm, folders, notes,
+                        onImport = { importLauncher.launch(arrayOf("*/*")) },
+                        onExportAll = { startExport(folders.map { it.id }.toSet(), notes.map { it.id }.toSet()) }
+                    )
                 }
             }
 
@@ -350,6 +408,26 @@ fun App(vm: VM) {
     if (moveSel) {
         MoveDialog(folders, { id -> vm.moveNotes(vm.selNotes.toList(), id); vm.clearSel(); moveSel = false }, { moveSel = false })
     }
+    if (newHabit || editHabit != null) {
+        HabitDialog(editHabit, { newHabit = false; editHabit = null }) { h ->
+            vm.saveHabit(h)
+            newHabit = false
+            editHabit = null
+        }
+    }
+    // if the app crashed last time, show the error so it can be copied and sent
+    var crashText by remember { mutableStateOf(runCatching { File(ctx.filesDir, "crash.txt").takeIf { it.exists() }?.readText() }.getOrNull()) }
+    val crashClip = LocalClipboardManager.current
+    val ct = crashText
+    if (ct != null) {
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("Nizance closed unexpectedly") },
+            text = { Column(Modifier.verticalScroll(rememberScrollState())) { Text(ct.take(1800), fontSize = 10.sp, fontFamily = FontFamily.Monospace) } },
+            confirmButton = { TextButton(onClick = { crashClip.setText(AnnotatedString(ct)) }) { Text("Copy error") } },
+            dismissButton = { TextButton(onClick = { File(ctx.filesDir, "crash.txt").delete(); crashText = null }) { Text("Dismiss") } }
+        )
+    }
 }
 
 @Composable
@@ -372,9 +450,32 @@ fun SelectionBar(
 }
 
 // ---------------------------------------------------------------------
+/** Tap = select; swipe up starting on the item = onSwipeUp (used by State Desk -> Pro-ier mode). */
 @Composable
-fun BottomBar(sel: Int, onSel: (Int) -> Unit) {
-    val items = listOf(Icons.Filled.Home to "Menu", Icons.Filled.CenterFocusStrong to "State Desk", Icons.Filled.Settings to "Settings")
+fun Modifier.tabGesture(onSwipeUp: (() -> Unit)?, onClick: () -> Unit): Modifier {
+    val tap by rememberUpdatedState(onClick)
+    val up by rememberUpdatedState(onSwipeUp)
+    val th = with(LocalDensity.current) { 32.dp.toPx() }
+    return this.pointerInput(Unit) {
+        awaitEachGesture {
+            awaitFirstDown()
+            var dx = 0f
+            var dy = 0f
+            do {
+                val ev = awaitPointerEvent()
+                val pc = ev.changes[0].positionChange()
+                dx += pc.x
+                dy += pc.y
+            } while (ev.changes.any { it.pressed })
+            if (dy < -th && abs(dy) > abs(dx)) up?.invoke()
+            else if (abs(dx) < th && abs(dy) < th) tap()
+        }
+    }
+}
+
+@Composable
+fun BottomBar(sel: Int, onSel: (Int) -> Unit, onDeskSwipeUp: () -> Unit) {
+    val items = listOf(Icons.Filled.Home to "Menu", Icons.Filled.CenterFocusStrong to "State Desk", Icons.Filled.CalendarToday to "Habits")
     Row(
         Modifier.fillMaxWidth().navigationBarsPadding().height(62.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -386,7 +487,7 @@ fun BottomBar(sel: Int, onSel: (Int) -> Unit) {
             val c by animateColorAsState(if (on) cs.onBackground else cs.onSurfaceVariant, tween(220), label = "bc")
             val sc by animateFloatAsState(if (on) 1.14f else 1f, spring(dampingRatio = .5f, stiffness = 400f), label = "bs")
             Column(
-                Modifier.widthIn(min = 72.dp).bounceClick { onSel(i) }.padding(vertical = 6.dp),
+                Modifier.widthIn(min = 72.dp).tabGesture(if (i == 1) onDeskSwipeUp else null) { onSel(i) }.padding(vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Icon(it.first, it.second, tint = c, modifier = Modifier.size(24.dp).graphicsLayer { scaleX = sc; scaleY = sc })
@@ -449,7 +550,8 @@ fun MenuPane(
     onLast: () -> Unit, onMore: () -> Unit, onSettings: () -> Unit, onNote: (Note) -> Unit, onDesk: (Folder) -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
-    var view by rememberSaveable { mutableIntStateOf(0) }   // 0 topics · 1 inbox · 2 all
+    var view by remember { mutableIntStateOf(vm.menuView) }
+    LaunchedEffect(view) { vm.setMenuView(view) }   // 0 topics · 1 inbox · 2 all
     var searching by remember { mutableStateOf(false) }
     var query by remember { mutableStateOf("") }
     var topMenu by remember { mutableStateOf(false) }
@@ -479,13 +581,8 @@ fun MenuPane(
             IconButton(onClick = { searching = !searching; if (!searching) query = "" }) {
                 Icon(if (searching) Icons.Filled.Close else Icons.Filled.Search, "Search")
             }
-            Box {
-                IconButton(onClick = { topMenu = true }) { Icon(Icons.Filled.MoreVert, "Menu") }
-                DropdownMenu(expanded = topMenu, onDismissRequest = { topMenu = false }) {
-                    DropdownMenuItem(text = { Text("Topics & folders") }, onClick = { topMenu = false; onMore() })
-                    DropdownMenuItem(text = { Text("Settings") }, onClick = { topMenu = false; onSettings() })
-                }
-            }
+            IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, "Settings") }
+            IconButton(onClick = onMore) { Icon(Icons.Filled.MoreVert, "Topics & folders") }
         }
         Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Pill("Inbox", view == 1) { view = if (view == 1) 0 else 1 }
@@ -547,46 +644,60 @@ fun MenuPane(
 @Composable
 fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNote: (Note) -> Unit) {
     val cs = MaterialTheme.colorScheme
+    val scope = rememberCoroutineScope()
     var pick by remember { mutableStateOf(false) }
     var opt by remember { mutableStateOf(false) }
-    var expanded by remember { mutableStateOf(false) }
+    var locked by remember { mutableStateOf(false) }
+    val panel = remember { Animatable(0f) }
+    var panelPx by remember { mutableFloatStateOf(1f) }
     val topics = folders.filter { it.parentId == null }
     val listState = rememberLazyListState()
-    // "Hold bar": only a pull that STARTS while the list is already at the top toggles it.
-    // Scrolling back up from deep in the list just stops at the top. Open = locked open; pull again to close.
-    val nested = remember {
-        object : NestedScrollConnection {
-            var started = false
-            var atTop = false
-            var fired = false
-            var pull = 0f
-
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (!started) {
-                    started = true
-                    fired = false
-                    pull = 0f
-                    atTop = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
-                }
-                return Offset.Zero
-            }
-
-            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (atTop && !fired && available.y > 0f) {
-                    pull += available.y
-                    if (pull > 90f) { fired = true; expanded = !expanded }
-                }
-                return Offset.Zero
-            }
-
-            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                started = false
-                return Velocity.Zero
-            }
-        }
+    val slop = with(LocalDensity.current) { 8.dp.toPx() }
+    val closeDist = with(LocalDensity.current) { 70.dp.toPx() }
+    fun setLocked(v: Boolean) {
+        locked = v
+        scope.launch { panel.animateTo(if (v) 1f else 0f, spring(dampingRatio = .8f, stiffness = 380f)) }
     }
     Box(Modifier.fillMaxSize()) {
-        Column(Modifier.fillMaxSize().topInset()) {
+        Column(
+            // "puller": once the list is at the top, a NEW downward drag stretches the bar.
+            // Let go early -> it snaps back; stretch past ~40% -> it locks open. Drag again to close it.
+            Modifier.fillMaxSize().topInset().pointerInput(Unit) {
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                    if (vm.pro) return@awaitEachGesture
+                    val startTop = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
+                    val startLocked = locked
+                    var dx = 0f
+                    var dy = 0f
+                    var engaged = false
+                    var lastV = if (startLocked) 1f else 0f
+                    do {
+                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        val ch = ev.changes[0]
+                        val pc = ch.positionChange()
+                        dx += pc.x
+                        dy += pc.y
+                        if (startTop && !engaged && abs(dy) > slop && abs(dy) > abs(dx) * 1.5f) {
+                            engaged = if (!startLocked) dy > 0f else true
+                        }
+                        if (engaged) {
+                            ch.consume()
+                            val h = if (panelPx < 1f) 1f else panelPx
+                            lastV = if (!startLocked) (dy * .7f / h).coerceIn(0f, 1.15f)
+                            else if (dy < 0f) (1f + dy / h).coerceIn(0f, 1f)
+                            else (1f + dy * .2f / h).coerceAtMost(1.12f)
+                            val v = lastV
+                            scope.launch { panel.snapTo(v) }
+                        }
+                    } while (ev.changes.any { it.pressed })
+                    if (engaged) {
+                        val keep = if (!startLocked) lastV > .4f else if (dy < 0f) lastV >= .6f else dy < closeDist
+                        setLocked(keep)
+                    }
+                }
+            }
+        ) {
             AnimatedVisibility(
                 visible = !vm.pro,
                 enter = expandVertically(tween(260)) + fadeIn(tween(200)),
@@ -622,12 +733,19 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                             }
                         }
                     }
-                    AnimatedVisibility(
-                        visible = expanded,
-                        enter = expandVertically(spring(dampingRatio = .9f, stiffness = 420f)) + fadeIn(tween(160)),
-                        exit = shrinkVertically(tween(240)) + fadeOut(tween(140))
+                    // the stretchy panel: compact topic names (no boxes) + Show/Hide notes
+                    Box(
+                        Modifier.fillMaxWidth().clipToBounds().layout { m, c ->
+                            val p = m.measure(c.copy(minHeight = 0, maxHeight = Constraints.Infinity))
+                            val h = (p.height * panel.value.coerceIn(0f, 1.15f)).roundToInt()
+                            layout(p.width, h) { p.place(0, 0) }
+                        }.graphicsLayer { alpha = panel.value.coerceIn(0f, 1f) }
                     ) {
-                        Row(Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 6.dp), verticalAlignment = Alignment.Top) {
+                        Row(
+                            Modifier.fillMaxWidth().onSizeChanged { panelPx = it.height.toFloat() }
+                                .padding(horizontal = 20.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
                             FlowRow(
                                 Modifier.weight(1f),
                                 horizontalArrangement = Arrangement.spacedBy(18.dp),
@@ -638,7 +756,7 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                                     Text(
                                         t.name, fontSize = 15.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
                                         color = if (on) cs.onBackground else cs.onSurfaceVariant, maxLines = 1,
-                                        modifier = Modifier.bounceClick { vm.setDesk(folder = t.id, sub = -1L, tag = null); expanded = false }
+                                        modifier = Modifier.bounceClick { vm.setDesk(folder = t.id, sub = -1L, tag = null); setLocked(false) }
                                             .padding(vertical = 6.dp)
                                     )
                                 }
@@ -657,31 +775,16 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
             }
             Crossfade(targetState = vm.pro, modifier = Modifier.weight(1f), animationSpec = tween(220), label = "pro") { pro ->
                 if (pro) ProPane(vm, f?.id ?: 0L, Modifier.fillMaxSize())
-                else DeskBody(vm, folders, notes, f, onNote, listState, nested)
+                else DeskBody(vm, folders, notes, f, onNote, listState)
             }
         }
-        // swipe up at the very bottom enters Pro-ier mode; a swipe there again leaves it
-        Box(
-            Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(110.dp).pointerInput(Unit) {
-                var dy = 0f
-                detectVerticalDragGestures(
-                    onDragStart = { dy = 0f },
-                    onVerticalDrag = { c, d -> dy += d; c.consume() },
-                    onDragEnd = {
-                        if (dy < -100f && !vm.pro) vm.pro = true
-                        else if (kotlin.math.abs(dy) > 100f && vm.pro) vm.pro = false
-                    },
-                    onDragCancel = {}
-                )
-            }
-        )
     }
 }
 
 @Composable
 private fun DeskBody(
     vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNote: (Note) -> Unit,
-    listState: LazyListState, nested: NestedScrollConnection
+    listState: LazyListState
 ) {
     val cs = MaterialTheme.colorScheme
     val look = LocalLook.current
@@ -725,7 +828,7 @@ private fun DeskBody(
             }
         }
         val tiles = if (sub == null) kids else emptyList()
-        Box(Modifier.weight(1f).nestedScroll(nested)) {
+        Box(Modifier.weight(1f)) {
             if (tiles.isEmpty() && (!showNotes || shown.isEmpty())) {
                 Empty(if (showNotes) "Nothing here yet.\nSwipe up on + to jot something down." else "No folders in this topic yet.\nPull down for Show notes.")
             } else {
@@ -766,10 +869,10 @@ fun SettingsPane(vm: VM, folders: List<Folder>, notes: List<Note>, onImport: () 
         modifier = Modifier.padding(top = 26.dp, bottom = 10.dp)
     )
     Column(
-        Modifier.fillMaxSize().topInset().verticalScroll(rememberScrollState())
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp).padding(bottom = 160.dp)
     ) {
-        Text("Settings", fontFamily = titleFont(), fontSize = 26.sp, fontWeight = FontWeight.Medium, modifier = Modifier.padding(vertical = 16.dp))
+        Spacer(Modifier.height(4.dp))
 
         Label("Theme")
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -881,6 +984,6 @@ fun SettingsPane(vm: VM, folders: List<Folder>, notes: List<Note>, onImport: () 
             }
         }
 
-        Text("Nizance 0.5", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
+        Text("Nizance 0.6", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
     }
 }
