@@ -1,6 +1,7 @@
 package com.nizance
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
@@ -141,12 +142,12 @@ fun Empty(msg: String) {
 @Composable
 fun Field(
     value: String, onChange: (String) -> Unit, hint: String, style: TextStyle,
-    modifier: Modifier = Modifier, singleLine: Boolean = false
+    modifier: Modifier = Modifier, singleLine: Boolean = false, vt: VisualTransformation = VisualTransformation.None
 ) {
     val cs = MaterialTheme.colorScheme
     BasicTextField(
         value = value, onValueChange = onChange, singleLine = singleLine, textStyle = style,
-        cursorBrush = SolidColor(cs.primary), modifier = modifier,
+        cursorBrush = SolidColor(cs.primary), modifier = modifier, visualTransformation = vt,
         decorationBox = { inner ->
             Box {
                 if (value.isEmpty()) Text(hint, style = style.copy(color = cs.onSurfaceVariant.copy(alpha = .6f)))
@@ -326,12 +327,12 @@ fun FolderTile(k: Folder, count: Int, onClick: () -> Unit) {
                 .bounceClick(onLong = { sel.toggleFolder(k.id) }, onClick = { if (sel.active) sel.toggleFolder(k.id) else onClick() })
                 .clip(shape).background(cs.surface.copy(alpha = look.glass))
                 .border(if (on) 2.dp else 1.dp, if (on) cs.primary else cs.outline.copy(alpha = .28f), shape)
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+                .padding((14f * look.tileScale).dp),
+            verticalArrangement = Arrangement.spacedBy((8f * look.tileScale).dp)
         ) {
-            FolderGlyph(Modifier.size(width = 46.dp, height = 38.dp), cs.primary)
-            Text(k.name, fontFamily = look.font, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurface)
-            Text("$count note" + (if (count == 1) "" else "s"), fontSize = 12.sp, color = cs.onSurfaceVariant)
+            FolderGlyph(Modifier.size(width = (46f * look.iconScale).dp, height = (38f * look.iconScale).dp), cs.primary)
+            Text(k.name, fontFamily = look.font, fontSize = (16f * look.tileScale).sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurface)
+            Text("$count note" + (if (count == 1) "" else "s"), fontSize = (12f * look.tileScale).sp, color = cs.onSurfaceVariant)
         }
         if (on) SelBadge(Modifier.align(Alignment.TopEnd).padding(10.dp))
     }
@@ -341,11 +342,12 @@ fun FolderTile(k: Folder, count: Int, onClick: () -> Unit) {
 @Composable
 fun FolderGrid(kids: List<Folder>, notes: List<Note>, onOpen: (Folder) -> Unit) {
     if (kids.isEmpty()) return
+    val fc = LocalLook.current.folderCols
     Column(Modifier.padding(start = 16.dp, end = 16.dp, bottom = 10.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        kids.chunked(2).forEach { row ->
+        kids.chunked(fc).forEach { row ->
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 row.forEach { k -> Box(Modifier.weight(1f)) { FolderTile(k, notes.count { it.folderId == k.id }) { onOpen(k) } } }
-                if (row.size == 1) Spacer(Modifier.weight(1f))
+                repeat(fc - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
     }
@@ -382,7 +384,8 @@ fun NoteGrid(
     val big = if (cols == 2) notes.filter { it.pinned } else emptyList()
     val rest = notes.filter { n -> big.none { it.id == n.id } }
     val chunks = rest.chunked(cols * 3)
-    val rows = tiles.chunked(cols)
+    val fcols = LocalLook.current.folderCols
+    val rows = tiles.chunked(fcols)
     LazyColumn(
         modifier, state = state,
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 150.dp),
@@ -392,7 +395,7 @@ fun NoteGrid(
             val row = rows[ri]
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 row.forEach { k -> Box(Modifier.weight(1f)) { FolderTile(k, tileCount(k)) { onTile(k) } } }
-                repeat(cols - row.size) { Spacer(Modifier.weight(1f)) }
+                repeat(fcols - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
         items(big.size, key = { "p" + big[it].id }) { i -> NoteCard(big[i], mode, true) { onOpen(big[i]) } }
@@ -427,4 +430,15 @@ fun NoteFlow(notes: List<Note>, mode: String, onOpen: (Note) -> Unit) {
             }
         }
     }
+}
+
+/** Borderless, thin tag label used in the State Desk tag line. */
+@Composable
+fun TagText(text: String, on: Boolean, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Text(
+        text, fontSize = 13.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+        color = if (on) cs.onBackground else cs.onSurfaceVariant, maxLines = 1,
+        modifier = Modifier.bounceClick(onClick = onClick).padding(horizontal = 4.dp, vertical = 6.dp)
+    )
 }

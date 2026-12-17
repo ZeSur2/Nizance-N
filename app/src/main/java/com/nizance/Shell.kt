@@ -3,6 +3,7 @@
 package com.nizance
 
 import android.app.Activity
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -214,7 +215,7 @@ fun App(vm: VM) {
     val deskSubF = folders.firstOrNull { it.id == vm.deskSub && it.parentId == deskFolder?.id }
     val target = if (page == 1) (deskSubF?.id ?: deskFolder?.id) else null
 
-    fun openNote(n: Note) {
+    fun openNote(n: Note, hl: String = "") {
         val f = folders.firstOrNull { it.id == n.folderId }
         if (f != null) {
             val topic = f.parentId ?: f.id
@@ -222,7 +223,7 @@ fun App(vm: VM) {
             if (topic != vm.deskFolder || sub != vm.deskSub) vm.setDesk(folder = topic, sub = sub, tag = null)
         }
         vm.markLast(n.id)
-        editor = EditorReq(n.id, n.folderId, false, n.isList)
+        editor = EditorReq(n.id, n.folderId, false, n.isList, hl)
     }
     fun newNote(list: Boolean) { editor = EditorReq(0L, target, false, list) }
     fun quickNote() { editor = EditorReq(0L, target, true, false) }
@@ -232,6 +233,17 @@ fun App(vm: VM) {
         if (n != null) openNote(n)
     }
     fun go(i: Int) { scope.launch { pager.animateScrollToPage(i) } }
+    fun hitClick(h: Hit, q: String) {
+        when (h.kind) {
+            "NOTE" -> notes.firstOrNull { it.id == h.noteId }?.let { openNote(it, q) }
+            "TASK" -> { vm.switchTopic(h.topic); vm.updatePro(true); go(1) }
+            "HABIT" -> go(2)
+            else -> folders.firstOrNull { it.id == h.topic }?.let { f ->
+                vm.setDesk(folder = f.parentId ?: f.id, sub = if (f.parentId != null) f.id else -1L, tag = null)
+                go(1)
+            }
+        }
+    }
 
     // if the app was closed while inside a note, come back to that note
     val startEditing = remember { vm.editingId }
@@ -273,7 +285,7 @@ fun App(vm: VM) {
                         0 -> MenuPane(
                             vm, folders, notes, notes.isNotEmpty(),
                             onLast = { openLast() }, onMore = { more = true }, onSettings = { settingsOpen = true },
-                            onNote = { openNote(it) }, onDesk = { f -> vm.setDesk(folder = f.parentId ?: f.id, sub = if (f.parentId != null) f.id else -1L, tag = null); go(1) }
+                            onNote = { openNote(it) }, onHit = { h, q -> hitClick(h, q) }, onDesk = { f -> vm.setDesk(folder = f.parentId ?: f.id, sub = if (f.parentId != null) f.id else -1L, tag = null); go(1) }
                         )
                         1 -> DeskPane(vm, folders, notes, deskFolder) { openNote(it) }
                         else -> HabitsPane(vm) { editHabit = it }
@@ -547,7 +559,7 @@ fun Fab(modifier: Modifier, onTap: () -> Unit, onSwipeUp: () -> Unit, onSwipeLef
 @Composable
 fun MenuPane(
     vm: VM, folders: List<Folder>, notes: List<Note>, canLast: Boolean,
-    onLast: () -> Unit, onMore: () -> Unit, onSettings: () -> Unit, onNote: (Note) -> Unit, onDesk: (Folder) -> Unit
+    onLast: () -> Unit, onMore: () -> Unit, onSettings: () -> Unit, onNote: (Note) -> Unit, onDesk: (Folder) -> Unit, onHit: (Hit, String) -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     var view by remember { mutableIntStateOf(vm.menuView) }
@@ -590,12 +602,17 @@ fun MenuPane(
         }
         Spacer(Modifier.height(6.dp))
         Box(Modifier.weight(1f)) {
-            val results = if (q.isEmpty()) emptyList() else notes.filter {
-                it.title.contains(q, true) || it.body.contains(q, true) || it.shortTitle.contains(q, true) || (it.sections ?: "").contains(q, true)
-            }
+            val hits = if (q.isEmpty()) emptyList() else runSearch(q, notes, folders, vm.tasks.toList(), vm.habits.toList())
+            val toks = searchTokens(q)
             when {
                 searching && q.isNotEmpty() ->
-                    if (results.isEmpty()) Empty("Nothing found.") else NoteGrid(results, "MOSAIC", onNote)
+                    if (hits.isEmpty()) Empty("Nothing found.") else LazyColumn(
+                        Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 150.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(hits.size) { i -> HitRow(hits[i], toks) { onHit(hits[i], q) } }
+                    }
                 view == 1 -> NoteGrid(notes.filter { it.folderId == null }, "MOSAIC", onNote)
                 view == 2 -> NoteGrid(notes, "MOSAIC", onNote)
                 else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 150.dp)) {
@@ -647,27 +664,29 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
     val scope = rememberCoroutineScope()
     var pick by remember { mutableStateOf(false) }
     var opt by remember { mutableStateOf(false) }
-    var locked by remember { mutableStateOf(false) }
-    val panel = remember { Animatable(0f) }
+    val panel = remember { Animatable(if (vm.deskPanel) 1f else 0f) }
     var panelPx by remember { mutableFloatStateOf(1f) }
     val topics = folders.filter { it.parentId == null }
+    val kids = if (f != null) folders.filter { it.parentId == f.id } else emptyList()
+    val sub = kids.firstOrNull { it.id == vm.deskSub }
+    val box: Folder? = sub ?: f
+    val layouts = listOf("MOSAIC" to "Mosaic", "TILES" to "Tiles", "LIST" to "List", "COMPACT" to "Compact")
     val listState = rememberLazyListState()
     val slop = with(LocalDensity.current) { 8.dp.toPx() }
     val closeDist = with(LocalDensity.current) { 70.dp.toPx() }
+    // the stretchy panel stays open (even across topic changes / app restarts) until pulled closed
     fun setLocked(v: Boolean) {
-        locked = v
+        vm.updatePanel(v)
         scope.launch { panel.animateTo(if (v) 1f else 0f, spring(dampingRatio = .8f, stiffness = 380f)) }
     }
     Box(Modifier.fillMaxSize()) {
         Column(
-            // "puller": once the list is at the top, a NEW downward drag stretches the bar.
-            // Let go early -> it snaps back; stretch past ~40% -> it locks open. Drag again to close it.
             Modifier.fillMaxSize().topInset().pointerInput(Unit) {
                 awaitEachGesture {
                     awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                     if (vm.pro) return@awaitEachGesture
                     val startTop = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
-                    val startLocked = locked
+                    val startLocked = vm.deskPanel
                     var dx = 0f
                     var dy = 0f
                     var engaged = false
@@ -718,7 +737,7 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                                     DropdownMenuItem(
                                         text = { Text(t.name) },
                                         leadingIcon = if (t.id == f?.id) ({ Icon(Icons.Filled.Check, null) }) else null,
-                                        onClick = { vm.setDesk(folder = t.id, sub = -1L, tag = null); pick = false }
+                                        onClick = { vm.switchTopic(t.id); pick = false }
                                     )
                                 }
                             }
@@ -730,10 +749,18 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                                     text = { Text(if (vm.deskShow) "Hide notes" else "Show notes") },
                                     onClick = { vm.setDesk(show = !vm.deskShow); opt = false }
                                 )
+                                if (box != null) {
+                                    layouts.forEach { g ->
+                                        DropdownMenuItem(
+                                            text = { Text((if (box.grid == g.first) "✓ " else "") + "Layout: " + g.second) },
+                                            onClick = { vm.updateFolder(box.copy(grid = g.first)); opt = false }
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
-                    // the stretchy panel: compact topic names (no boxes) + Show/Hide notes
+                    // the stretchy panel: compact topic names (no boxes) + Show/Hide notes + layouts
                     Box(
                         Modifier.fillMaxWidth().clipToBounds().layout { m, c ->
                             val p = m.measure(c.copy(minHeight = 0, maxHeight = Constraints.Infinity))
@@ -756,25 +783,37 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                                     Text(
                                         t.name, fontSize = 15.sp, fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
                                         color = if (on) cs.onBackground else cs.onSurfaceVariant, maxLines = 1,
-                                        modifier = Modifier.bounceClick { vm.setDesk(folder = t.id, sub = -1L, tag = null); setLocked(false) }
-                                            .padding(vertical = 6.dp)
+                                        modifier = Modifier.bounceClick { vm.switchTopic(t.id) }.padding(vertical = 6.dp)
                                     )
                                 }
                             }
-                            Row(
-                                Modifier.bounceClick { vm.setDesk(show = !vm.deskShow) }.padding(start = 14.dp, top = 6.dp, bottom = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(Icons.Filled.FilterList, null, tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text(if (vm.deskShow) "Hide notes" else "Show notes", fontSize = 13.sp, color = cs.onSurfaceVariant)
+                            Column(Modifier.padding(start = 14.dp)) {
+                                Row(
+                                    Modifier.bounceClick { vm.setDesk(show = !vm.deskShow) }.padding(top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Filled.FilterList, null, tint = cs.onSurfaceVariant, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (vm.deskShow) "Hide notes" else "Show notes", fontSize = 13.sp, color = cs.onSurfaceVariant)
+                                }
+                                if (box != null) {
+                                    layouts.forEach { g ->
+                                        val on = box.grid == g.first
+                                        Text(
+                                            (if (on) "✓ " else "") + g.second, fontSize = 13.sp,
+                                            color = if (on) cs.onBackground else cs.onSurfaceVariant,
+                                            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
+                                            modifier = Modifier.bounceClick { vm.updateFolder(box.copy(grid = g.first)) }.padding(vertical = 5.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
                 }
             }
             Crossfade(targetState = vm.pro, modifier = Modifier.weight(1f), animationSpec = tween(220), label = "pro") { pro ->
-                if (pro) ProPane(vm, f?.id ?: 0L, Modifier.fillMaxSize())
+                if (pro) ProPane(vm, f?.id ?: 0L, Modifier.fillMaxSize(), notes, onNote)
                 else DeskBody(vm, folders, notes, f, onNote, listState)
             }
         }
@@ -818,13 +857,23 @@ private fun DeskBody(
                 )
             }
         }
-        if (sub != null) {
-            Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { Pill("‹  " + sub.name, false) { vm.setDesk(sub = -1L, tag = null) } }
-        }
-        if (showNotes && tags.isNotEmpty()) {
-            LazyRow(contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                item { Pill("All", tag == null) { vm.setDesk(tag = null) } }
-                items(tags) { t -> Pill(t, tag == t) { vm.setDesk(tag = t) } }
+        if (sub != null || (showNotes && tags.isNotEmpty())) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (sub != null) {
+                    Text(
+                        "‹ " + sub.name, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = cs.onBackground, maxLines = 1,
+                        modifier = Modifier.bounceClick { vm.setDesk(sub = -1L, tag = null) }.padding(horizontal = 6.dp, vertical = 6.dp)
+                    )
+                }
+                if (showNotes && tags.isNotEmpty()) {
+                    LazyRow(
+                        Modifier.weight(1f, fill = false), horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        contentPadding = PaddingValues(horizontal = 6.dp)
+                    ) {
+                        item { TagText("All", tag == null) { vm.setDesk(tag = null) } }
+                        items(tags) { t -> TagText(t, tag == t) { vm.setDesk(tag = t) } }
+                    }
+                }
             }
         }
         val tiles = if (sub == null) kids else emptyList()
@@ -919,6 +968,17 @@ fun SettingsPane(vm: VM, folders: List<Folder>, notes: List<Note>, onImport: () 
         Label("Card glass")
         Slider(value = vm.glass, onValueChange = { vm.setLook(glass = it) }, valueRange = .35f..1f)
 
+        Label("Folders")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(2, 3, 4).forEach { c -> Pill(c.toString() + "×" + c, vm.folderCols == c) { vm.updateFolderLook(cols = c) } }
+        }
+        Text("Tile size", fontSize = 13.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 12.dp))
+        Slider(value = vm.tileScale, onValueChange = { vm.updateFolderLook(tile = it) }, valueRange = .6f..1.2f)
+        Text("Folder icon size", fontSize = 13.sp, color = cs.onSurfaceVariant)
+        Slider(value = vm.iconScale, onValueChange = { vm.updateFolderLook(icon = it) }, valueRange = .5f..1.6f)
+        val tileW = ((LocalConfiguration.current.screenWidthDp - 72 - (vm.folderCols - 1) * 10) / vm.folderCols).coerceAtLeast(60)
+        Box(Modifier.padding(top = 6.dp).width(tileW.dp)) { FolderTile(Folder(id = -1L, name = "Preview"), 3) { } }
+
         Label("Data")
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Pill("Import notes", false) { onImport() }
@@ -984,6 +1044,6 @@ fun SettingsPane(vm: VM, folders: List<Folder>, notes: List<Note>, onImport: () 
             }
         }
 
-        Text("Nizance 0.6", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
+        Text("Nizance 0.7", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
     }
 }

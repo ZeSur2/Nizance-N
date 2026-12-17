@@ -43,7 +43,10 @@ val Accents = listOf(
     "Sky" to Color(0xFF7BA7C9), "Plum" to Color(0xFFB08BC9), "Sand" to Color(0xFFD9B26F)
 )
 
-class Look(val glass: Float, val radius: Dp, val font: FontFamily)
+class Look(
+    val glass: Float, val radius: Dp, val font: FontFamily,
+    val folderCols: Int = 2, val tileScale: Float = 1f, val iconScale: Float = 1f
+)
 
 val LocalLook = compositionLocalOf { Look(.8f, 20.dp, FontFamily.Serif) }
 
@@ -71,7 +74,8 @@ fun NizanceTheme(vm: VM, content: @Composable () -> Unit) {
     )
     val look = Look(
         vm.glass, listOf(8.dp, 20.dp, 30.dp)[vm.corner.coerceIn(0, 2)],
-        if (vm.serifTitles) FontFamily.Serif else FontFamily.Default
+        if (vm.serifTitles) FontFamily.Serif else FontFamily.Default,
+        vm.folderCols, vm.tileScale, vm.iconScale
     )
     val view = LocalView.current
     SideEffect {

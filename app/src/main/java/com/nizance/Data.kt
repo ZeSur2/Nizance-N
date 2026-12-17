@@ -136,16 +136,22 @@ val MIG_4_5 = object : Migration(4, 5) {
 }
 
 /** A habit: period WEEK (days 1..7 = Mon..Sun) or MONTH (days = dates 1..31). done = ISO dates. */
-data class Habit(val id: Long, val name: String, val period: String, val days: List<Int>, val done: List<String>)
+data class Habit(
+    val id: Long, val name: String, val period: String, val days: List<Int>, val done: List<String>,
+    val tag: String = "", val mode: String = "NORMAL", val relapses: List<String> = emptyList()
+)
 
 /** A boxed "sectionized" block inside a note. */
-data class Sec(val name: String, val text: String, val created: Long)
+data class Sec(val name: String, val text: String, val created: Long, val id: Long = 0L, val plain: Boolean = false)
 
 fun Note.secs(): List<Sec> = try {
     val a = JSONArray(sections ?: "[]")
     List(a.length()) { i ->
         val o = a.get(i)
-        if (o is JSONObject) Sec(o.optString("n"), o.optString("t"), o.optLong("c")) else Sec("", o.toString(), 0L)
+        if (o is JSONObject) {
+            val c = o.optLong("c")
+            Sec(o.optString("n"), o.optString("t"), c, o.optLong("i", if (c != 0L) c else -(i + 1L)), o.optBoolean("p"))
+        } else Sec("", o.toString(), 0L, -(i + 1L), false)
     }
 } catch (e: Exception) {
     emptyList()
@@ -156,12 +162,18 @@ fun Note.sectionList(): List<String> = secs().map { it.text }
 fun List<Sec>.toSectionJson(): String? {
     if (isEmpty()) return null
     val a = JSONArray()
-    forEach { a.put(JSONObject().put("n", it.name).put("t", it.text).put("c", it.created)) }
+    forEach { a.put(JSONObject().put("n", it.name).put("t", it.text).put("c", it.created).put("i", it.id).put("p", it.plain)) }
     return a.toString()
 }
 
 /** Pro mode tasks. kind = PRIOR (to-do list) | PROIER (long-term goal with minor goals). */
-data class TaskList(val id: Long, val topic: Long, val kind: String, val title: String, val items: List<CItem>, val target: Long)
+/** A small note typed straight into a task (with optional photos). */
+data class TNote(val id: Long, val text: String, val images: List<String>)
+
+data class TaskList(
+    val id: Long, val topic: Long, val kind: String, val title: String, val items: List<CItem>, val target: Long,
+    val notes: List<TNote> = emptyList(), val linked: List<Long> = emptyList()
+)
 
 fun thumbOf(p: String): String {
     val t = p.removeSuffix(".jpg") + "_t.jpg"
@@ -222,6 +234,8 @@ class VM(app: Application) : AndroidViewModel(app) {
 
     fun setDesk(folder: Long = deskFolder, sub: Long = deskSub, show: Boolean = deskShow, tag: String? = deskTag) {
         deskFolder = folder; deskSub = sub; deskShow = show; deskTag = tag
+        topicMem[folder] = sub to tag
+        persistMem()
         prefs.edit().putLong("deskF", folder).putLong("deskS", sub).putBoolean("deskShow", show).putString("deskTag", tag).apply()
     }
 
@@ -343,7 +357,21 @@ class VM(app: Application) : AndroidViewModel(app) {
                 val o = a.getJSONObject(i)
                 val ia = o.getJSONArray("items")
                 val its = List(ia.length()) { k -> val x = ia.getJSONObject(k); CItem(x.getBoolean("d"), x.getString("t")) }
-                tasks.add(TaskList(o.getLong("id"), o.getLong("topic"), o.getString("kind"), o.getString("title"), its, o.optLong("target")))
+                val na = o.optJSONArray("notes")
+                val tnotes = ArrayList<TNote>()
+                if (na != null) {
+                    for (k in 0 until na.length()) {
+                        val x = na.getJSONObject(k)
+                        val ima = x.optJSONArray("images")
+                        val imgs = ArrayList<String>()
+                        if (ima != null) { for (m in 0 until ima.length()) { imgs.add(ima.getString(m)) } }
+                        tnotes.add(TNote(x.getLong("id"), x.optString("text"), imgs))
+                    }
+                }
+                val la = o.optJSONArray("linked")
+                val links = ArrayList<Long>()
+                if (la != null) { for (k in 0 until la.length()) { links.add(la.getLong(k)) } }
+                tasks.add(TaskList(o.getLong("id"), o.getLong("topic"), o.getString("kind"), o.getString("title"), its, o.optLong("target"), tnotes, links))
             }
         } catch (e: Exception) {
         }
@@ -354,7 +382,9 @@ class VM(app: Application) : AndroidViewModel(app) {
         tasks.forEach { t ->
             val ia = JSONArray()
             t.items.forEach { ia.put(JSONObject().put("t", it.text).put("d", it.done)) }
-            a.put(JSONObject().put("id", t.id).put("topic", t.topic).put("kind", t.kind).put("title", t.title).put("target", t.target).put("items", ia))
+            val nja = JSONArray()
+            t.notes.forEach { tn -> nja.put(JSONObject().put("id", tn.id).put("text", tn.text).put("images", JSONArray(tn.images))) }
+            a.put(JSONObject().put("id", t.id).put("topic", t.topic).put("kind", t.kind).put("title", t.title).put("target", t.target).put("items", ia).put("notes", nja).put("linked", JSONArray(t.linked)))
         }
         prefs.edit().putString("tasks", a.toString()).apply()
     }
@@ -369,9 +399,60 @@ class VM(app: Application) : AndroidViewModel(app) {
         if (i >= 0) { tasks[i] = t; persistTasks() }
     }
 
+    /** Apply a change to the CURRENT version of a task (safe to call from async callbacks). */
+    fun editTask(id: Long, f: (TaskList) -> TaskList) {
+        val i = tasks.indexOfFirst { it.id == id }
+        if (i >= 0) { tasks[i] = f(tasks[i]); persistTasks() }
+    }
+
     fun deleteTask(id: Long) {
         tasks.removeAll { it.id == id }
         persistTasks()
+    }
+
+    // ---------- folder tiles look (Settings) ----------
+    var folderCols by mutableIntStateOf(prefs.getInt("fcols", 2))
+        private set
+    var tileScale by mutableFloatStateOf(prefs.getFloat("tscale", 1f))
+        private set
+    var iconScale by mutableFloatStateOf(prefs.getFloat("iscale", 1f))
+        private set
+
+    fun updateFolderLook(cols: Int = folderCols, tile: Float = tileScale, icon: Float = iconScale) {
+        folderCols = cols; tileScale = tile; iconScale = icon
+        prefs.edit().putInt("fcols", cols).putFloat("tscale", tile).putFloat("iscale", icon).apply()
+    }
+
+    // ---------- State Desk: stretchy top panel + per-topic memory ----------
+    var deskPanel by mutableStateOf(prefs.getBoolean("deskPanel", false))
+        private set
+
+    fun updatePanel(v: Boolean) {
+        deskPanel = v
+        prefs.edit().putBoolean("deskPanel", v).apply()
+    }
+
+    private val topicMem = HashMap<Long, Pair<Long, String?>>().also { m ->
+        try {
+            val o = JSONObject(prefs.getString("topicMem", "{}") ?: "{}")
+            o.keys().forEach { k ->
+                val x = o.getJSONObject(k)
+                m[k.toLong()] = x.optLong("s", -1L) to (if (x.has("t") && !x.isNull("t")) x.getString("t") else null)
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun persistMem() {
+        val o = JSONObject()
+        topicMem.forEach { (k, v) -> o.put(k.toString(), JSONObject().put("s", v.first).put("t", v.second ?: JSONObject.NULL)) }
+        prefs.edit().putString("topicMem", o.toString()).apply()
+    }
+
+    /** Switch topic but come back to where you were in it (folder + tag). */
+    fun switchTopic(id: Long) {
+        val m = topicMem[id]
+        setDesk(folder = id, sub = m?.first ?: -1L, tag = m?.second)
     }
 
     // ---------- remembered UI state ----------
@@ -408,10 +489,14 @@ class VM(app: Application) : AndroidViewModel(app) {
                 val o = a.getJSONObject(i)
                 val da = o.getJSONArray("days")
                 val dn = o.getJSONArray("done")
+                val ra = o.optJSONArray("relapses")
+                val rl = ArrayList<String>()
+                if (ra != null) { for (k in 0 until ra.length()) { rl.add(ra.getString(k)) } }
                 habits.add(
                     Habit(
                         o.getLong("id"), o.getString("name"), o.getString("period"),
-                        List(da.length()) { da.getInt(it) }, List(dn.length()) { dn.getString(it) }
+                        List(da.length()) { da.getInt(it) }, List(dn.length()) { dn.getString(it) },
+                        o.optString("tag"), o.optString("mode", "NORMAL"), rl
                     )
                 )
             }
@@ -425,6 +510,7 @@ class VM(app: Application) : AndroidViewModel(app) {
             a.put(
                 JSONObject().put("id", h.id).put("name", h.name).put("period", h.period)
                     .put("days", JSONArray(h.days)).put("done", JSONArray(h.done))
+                    .put("tag", h.tag).put("mode", h.mode).put("relapses", JSONArray(h.relapses))
             )
         }
         prefs.edit().putString("habits", a.toString()).apply()
@@ -438,6 +524,16 @@ class VM(app: Application) : AndroidViewModel(app) {
 
     fun deleteHabit(id: Long) {
         habits.removeAll { it.id == id }
+        persistHabits()
+    }
+
+    fun toggleRelapse(id: Long, date: String) {
+        val i = habits.indexOfFirst { it.id == id }
+        if (i < 0) return
+        val h = habits[i]
+        val l = h.relapses.toMutableList()
+        if (!l.remove(date)) l.add(date)
+        habits[i] = h.copy(relapses = l.sorted())
         persistHabits()
     }
 

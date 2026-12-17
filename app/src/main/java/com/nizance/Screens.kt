@@ -13,6 +13,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.text.input.VisualTransformation
+import kotlin.math.abs
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
@@ -173,7 +180,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-data class EditorReq(val id: Long, val folderId: Long?, val quick: Boolean, val list: Boolean)
+data class EditorReq(val id: Long, val folderId: Long?, val quick: Boolean, val list: Boolean, val hl: String = "")
 data class TabSpec(val emoji: String?, val label: String)
 data class FolderDlg(val folder: Folder?, val parent: Long?)
 
@@ -350,6 +357,16 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
     var bodyFocus by remember { mutableStateOf(false) }
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val clipboard = LocalClipboardManager.current
+    val hlToks = remember(req.hl) { searchTokens(req.hl) }
+    val hlTf = remember(hlToks) { highlightTransform(hlToks) }
+    val expanded = remember { mutableStateListOf<Long>() }
+    var smartRange by remember { mutableStateOf<TextRange?>(null) }
+    fun applySel(r: TextRange) {
+        scope.launch {
+            delay(35)
+            tfv = tfv.copy(selection = r)
+        }
+    }
     var manage by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     var viewportH by remember { mutableIntStateOf(0) }
@@ -404,7 +421,8 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
     fun slideClose() { scope.launch { off.animateTo(wpx, tween(220)); close() } }
     fun sectionize() {
         if (d.isList || d.body.isBlank()) return
-        d = d.copy(sections = (d.secs() + Sec("", d.body.trim('\n'), System.currentTimeMillis())).toSectionJson(), body = "")
+        val now = System.currentTimeMillis()
+        d = d.copy(sections = (d.secs() + Sec("", d.body.trim('\n'), now, now)).toSectionJson(), body = "")
     }
     BackHandler { slideClose() }
 
@@ -485,7 +503,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
                 Field(
                     d.title, { d = d.copy(title = it) }, "Title",
                     TextStyle(color = cs.onBackground, fontSize = 28.sp, fontFamily = titleFont(), fontWeight = FontWeight.Medium, lineHeight = 34.sp),
-                    Modifier.fillMaxWidth().focusRequester(titleFr)
+                    Modifier.fillMaxWidth().focusRequester(titleFr), vt = hlTf
                 )
             }
             if (d.isList) {
@@ -498,33 +516,40 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
                 order.forEach { i ->
                     val sc = secs[i]
                     val shift = if (dragI < 0 || secMode != 1 || i == dragI) 0 else if (i > dragI && i <= tgt) -1 else if (i < dragI && i >= tgt) 1 else 0
-                    key(sc.created, sc.text) {
-                        SectionBox(
-                            sc, i, secMode, shift, stepPx, dragI == i, dragOff,
-                            onName = { nm -> d = d.copy(sections = secs.mapIndexed { k, x -> if (k == i) x.copy(name = nm) else x }.toSectionJson()) },
-                            onCopy = { clipboard.setText(AnnotatedString(sc.text)) },
-                            onUnsection = {
-                                d = d.copy(
-                                    sections = secs.filterIndexed { k, _ -> k != i }.toSectionJson(),
-                                    body = sc.text + (if (d.body.isBlank()) "" else "\n\n" + d.body)
-                                )
-                            },
-                            onDelete = { d = d.copy(sections = secs.filterIndexed { k, _ -> k != i }.toSectionJson()) },
-                            onMode = { m -> d = d.copy(secMode = m) },
-                            onDragStart = { dragI = i; dragOff = 0f },
-                            onDrag = { dy -> dragOff += dy },
-                            onDragEnd = {
-                                val to = tgt
-                                if (to >= 0 && to != i) {
-                                    val m = secs.toMutableList()
-                                    val moved = m.removeAt(i)
-                                    m.add(to, moved)
-                                    d = d.copy(sections = m.toSectionJson())
+                    key(sc.id) {
+                        if (sc.plain && secMode != 1) {
+                            PlainBlock(
+                                sc, hlTf,
+                                onText = { t -> d = d.copy(sections = secs.mapIndexed { k, x -> if (k == i) x.copy(text = t) else x }.toSectionJson()) },
+                                onSection = { d = d.copy(sections = secs.mapIndexed { k, x -> if (k == i) x.copy(plain = false) else x }.toSectionJson()) }
+                            )
+                        } else {
+                            SectionBox(
+                                sc, i, secMode, shift, stepPx, dragI == i, dragOff,
+                                expanded.contains(sc.id), expanded.isEmpty(), hlToks,
+                                onName = { nm -> d = d.copy(sections = secs.mapIndexed { k, x -> if (k == i) x.copy(name = nm) else x }.toSectionJson()) },
+                                onCopy = { clipboard.setText(AnnotatedString(sc.text)) },
+                                // unsection keeps the text exactly where it was (between its neighbours)
+                                onUnsection = { d = d.copy(sections = secs.mapIndexed { k, x -> if (k == i) x.copy(plain = true) else x }.toSectionJson()) },
+                                onDelete = { d = d.copy(sections = secs.filterIndexed { k, _ -> k != i }.toSectionJson()) },
+                                onMode = { m -> d = d.copy(secMode = m) },
+                                onToggle = { if (!expanded.remove(sc.id)) expanded.add(sc.id) },
+                                onText = { t -> d = d.copy(sections = secs.mapIndexed { k, x -> if (k == i) x.copy(text = t) else x }.toSectionJson()) },
+                                onDragStart = { dragI = i; dragOff = 0f },
+                                onDrag = { dy -> dragOff += dy },
+                                onDragEnd = {
+                                    val to = tgt
+                                    if (to >= 0 && to != i) {
+                                        val m = secs.toMutableList()
+                                        val moved = m.removeAt(i)
+                                        m.add(to, moved)
+                                        d = d.copy(sections = m.toSectionJson())
+                                    }
+                                    dragI = -1
+                                    dragOff = 0f
                                 }
-                                dragI = -1
-                                dragOff = 0f
-                            }
-                        )
+                            )
+                        }
                     }
                 }
                 val st = TextStyle(color = cs.onBackground, fontSize = 17.sp, lineHeight = 26.sp)
@@ -533,7 +558,50 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
                     onValueChange = { tfv = it; if (it.text != d.body) d = d.copy(body = it.text) },
                     textStyle = st, cursorBrush = SolidColor(cs.primary),
                     onTextLayout = { lay = it },
+                    visualTransformation = hlTf,
                     modifier = Modifier.fillMaxWidth().heightIn(min = 240.dp)
+                        .pointerInput(Unit) {
+                            // double tap = link or sentence, triple tap = paragraph,
+                            // tap one word inside a smart selection = just that word
+                            var lastT = 0L
+                            var lastX = 0f
+                            var lastY = 0f
+                            var count = 0
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                val up = waitForUpOrCancellation()
+                                if (up != null) {
+                                    val now = System.currentTimeMillis()
+                                    val p = up.position
+                                    val close = now - lastT < 320 && abs(p.x - lastX) < 70f && abs(p.y - lastY) < 70f
+                                    count = if (close) count + 1 else 1
+                                    lastT = now
+                                    lastX = p.x
+                                    lastY = p.y
+                                    val l = lay
+                                    if (l != null) {
+                                        val t = tfv.text
+                                        val o = l.getOffsetForPosition(p).coerceIn(0, t.length)
+                                        if (count == 2) {
+                                            val r = urlRange(t, o) ?: sentenceRange(t, o)
+                                            if (r.length > 0) { smartRange = r; applySel(r) }
+                                        } else if (count >= 3) {
+                                            smartRange = null
+                                            applySel(paragraphRange(t, o))
+                                        } else {
+                                            val sr = smartRange
+                                            if (sr != null && o >= sr.min && o <= sr.max) {
+                                                val w = wordRange(t, o)
+                                                smartRange = null
+                                                if (w != null) applySel(w)
+                                            } else {
+                                                smartRange = null
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         .focusRequester(bodyFr).onGloballyPositioned { fieldTop = it.positionInParent().y.roundToInt() }
                         .onFocusChanged { bodyFocus = it.isFocused },
                     decorationBox = { inner ->
@@ -550,7 +618,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
         }
         androidx.compose.animation.AnimatedVisibility(
             visible = scroll.canScrollForward && !imeOpen,
-            modifier = Modifier.align(Alignment.BottomStart).padding(start = 16.dp, bottom = 12.dp),
+            modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 12.dp),
             enter = fadeIn(tween(160)), exit = fadeOut(tween(120))
         ) {
             Box(
@@ -663,15 +731,32 @@ fun Checklist(body: String, onBody: (String) -> Unit) {
 //  Sectionized box · Move dialog
 // =====================================================================
 @Composable
+fun PlainBlock(s: Sec, vt: VisualTransformation, onText: (String) -> Unit, onSection: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+        Field(
+            s.text, onText, "Write…", TextStyle(color = cs.onBackground, fontSize = 17.sp, lineHeight = 26.sp),
+            Modifier.weight(1f).heightIn(min = 40.dp), vt = vt
+        )
+        IconButton(onClick = onSection, modifier = Modifier.size(36.dp)) {
+            Icon(Icons.Filled.ViewAgenda, "Make section", tint = cs.onSurfaceVariant.copy(alpha = .7f), modifier = Modifier.size(16.dp))
+        }
+    }
+}
+
+@Composable
 fun SectionBox(
     s: Sec, index: Int, mode: Int, shift: Int, stepPx: Float, dragging: Boolean, dragOff: Float,
+    expanded: Boolean, canDrag: Boolean, hl: List<String>,
     onName: (String) -> Unit, onCopy: () -> Unit, onUnsection: () -> Unit, onDelete: () -> Unit,
-    onMode: (Int) -> Unit, onDragStart: () -> Unit, onDrag: (Float) -> Unit, onDragEnd: () -> Unit
+    onMode: (Int) -> Unit, onToggle: () -> Unit, onText: (String) -> Unit,
+    onDragStart: () -> Unit, onDrag: (Float) -> Unit, onDragEnd: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     var m by remember { mutableStateOf(false) }
     var fm by remember { mutableStateOf(false) }
     val sh by animateFloatAsState(shift * stepPx, spring(stiffness = 600f), label = "shift")
+    val rot by animateFloatAsState(if (expanded) 180f else 0f, spring(stiffness = 500f), label = "rot")
     val ds by rememberUpdatedState(onDragStart)
     val dr by rememberUpdatedState(onDrag)
     val de by rememberUpdatedState(onDragEnd)
@@ -679,18 +764,25 @@ fun SectionBox(
     val shape = RoundedCornerShape(14.dp)
     val mini = mode == 1
     val nameStyle = TextStyle(color = cs.onBackground, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+    val bodyStyle = TextStyle(color = cs.onBackground, fontSize = 17.sp, lineHeight = 26.sp)
     Column(
         Modifier.fillMaxWidth()
             .offset { IntOffset(0, (if (dragging) dragOff else sh).roundToInt()) }
             .zIndex(if (dragging) 1f else 0f)
-            .then(if (mini) Modifier.height(48.dp) else Modifier)
+            .then(if (mini && !expanded) Modifier.height(48.dp) else Modifier)
             .clip(shape).background(cs.onBackground.copy(alpha = if (dragging) .16f else .08f))
             .border(1.dp, cs.outline.copy(alpha = .8f), shape)
             .padding(start = 14.dp, end = 4.dp, top = if (mini) 0.dp else 2.dp, bottom = if (mini) 0.dp else 12.dp),
-        verticalArrangement = if (mini) Arrangement.Center else Arrangement.Top
+        verticalArrangement = if (mini && !expanded) Arrangement.Center else Arrangement.Top
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Field(s.name, onName, "Section " + (index + 1), nameStyle, Modifier.weight(1f), singleLine = true)
+        Row(Modifier.then(if (mini) Modifier.height(46.dp) else Modifier), verticalAlignment = Alignment.CenterVertically) {
+            Field(s.name, onName, if (s.plain) "Text" else "Section " + (index + 1), nameStyle, Modifier.weight(1f), singleLine = true)
+            if (mini) {
+                // arrow: slide this section open right here so it can be read and edited in place
+                IconButton(onClick = onToggle) {
+                    Icon(Icons.Filled.KeyboardArrowDown, "Expand", tint = cs.onBackground, modifier = Modifier.size(22.dp).rotate(rot))
+                }
+            }
             Box {
                 IconButton(onClick = { fm = true }) {
                     Icon(Icons.Filled.FilterList, "Section order", tint = cs.onBackground, modifier = Modifier.size(18.dp))
@@ -705,18 +797,22 @@ fun SectionBox(
                 }
             }
             if (mini) {
-                // hold the handle, then drag up or down
+                // hold the handle, then drag up or down (collapse open sections first)
                 Box(
-                    Modifier.size(44.dp).pointerInput(Unit) {
-                        detectDragGesturesAfterLongPress(
-                            onDragStart = { hap.performHapticFeedback(HapticFeedbackType.LongPress); ds() },
-                            onDrag = { change, amount -> change.consume(); dr(amount.y) },
-                            onDragEnd = { de() },
-                            onDragCancel = { de() }
-                        )
-                    },
+                    Modifier.size(44.dp).then(
+                        if (canDrag) Modifier.pointerInput(Unit) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { hap.performHapticFeedback(HapticFeedbackType.LongPress); ds() },
+                                onDrag = { change, amount -> change.consume(); dr(amount.y) },
+                                onDragEnd = { de() },
+                                onDragCancel = { de() }
+                            )
+                        } else Modifier
+                    ),
                     contentAlignment = Alignment.Center
-                ) { Icon(Icons.Filled.DragHandle, "Hold and drag to move", tint = cs.onBackground) }
+                ) {
+                    Icon(Icons.Filled.DragHandle, "Hold and drag to move", tint = cs.onBackground.copy(alpha = if (canDrag) 1f else .3f))
+                }
             } else {
                 IconButton(onClick = onCopy) {
                     Icon(Icons.Filled.ContentCopy, "Copy section", tint = cs.onBackground, modifier = Modifier.size(18.dp))
@@ -726,15 +822,23 @@ fun SectionBox(
                         Icon(Icons.Filled.MoreVert, null, tint = cs.onBackground, modifier = Modifier.size(18.dp))
                     }
                     DropdownMenu(expanded = m, onDismissRequest = { m = false }) {
-                        DropdownMenuItem(text = { Text("Edit (unsection)") }, onClick = { m = false; onUnsection() })
+                        DropdownMenuItem(text = { Text("Unsection (keeps its place)") }, onClick = { m = false; onUnsection() })
                         DropdownMenuItem(text = { Text("Delete section") }, onClick = { m = false; onDelete() })
                     }
                 }
             }
         }
-        if (!mini) {
+        if (mini) {
+            AnimatedVisibility(
+                visible = expanded,
+                enter = expandVertically(tween(220)) + fadeIn(tween(160)),
+                exit = shrinkVertically(tween(200)) + fadeOut(tween(120))
+            ) {
+                Field(s.text, onText, "Text", bodyStyle, Modifier.fillMaxWidth().padding(end = 10.dp, top = 2.dp, bottom = 12.dp))
+            }
+        } else {
             SelectionContainer {
-                Text(s.text, fontSize = 17.sp, lineHeight = 26.sp, color = cs.onBackground, modifier = Modifier.padding(end = 10.dp))
+                Text(highlighted(s.text, hl), fontSize = 17.sp, lineHeight = 26.sp, color = cs.onBackground, modifier = Modifier.padding(end = 10.dp))
             }
         }
     }
