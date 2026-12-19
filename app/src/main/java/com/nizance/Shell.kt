@@ -19,14 +19,18 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import java.io.File
+import java.time.LocalDate
+import java.time.ZoneOffset
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -47,6 +51,9 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -147,7 +154,6 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -177,7 +183,8 @@ fun App(vm: VM) {
     var editHabit by remember { mutableStateOf<Habit?>(null) }
     var pickHabit by remember { mutableStateOf<Habit?>(null) }
     var historyOpen by remember { mutableStateOf(false) }
-    val pager = rememberPagerState(initialPage = vm.page.coerceIn(0, 2), pageCount = { 3 })
+    var calDay by remember { mutableStateOf(LocalDate.now()) }
+    val pager = rememberPagerState(initialPage = vm.page.coerceIn(0, 3), pageCount = { 4 })
     val page = pager.currentPage
     LaunchedEffect(page) { vm.updatePage(page) }
     val deskFolder = folders.firstOrNull { it.id == vm.deskFolder } ?: folders.firstOrNull()
@@ -298,9 +305,14 @@ fun App(vm: VM) {
                             onNote = { openNote(it) }, onHit = { h, q -> hitClick(h, q) }, onDesk = { f -> vm.setDesk(folder = f.parentId ?: f.id, sub = if (f.parentId != null) f.id else -1L, tag = null); go(1) }
                         )
                         1 -> DeskPane(vm, folders, notes, deskFolder) { openNote(it) }
-                        else -> HabitsPane(
+                        2 -> HabitsPane(
                             vm, notes, onEdit = { editHabit = it }, onNote = { openNote(it) },
                             onAttach = { h -> pickHabit = h; go(0) }, onHistory = { historyOpen = true }
+                        )
+                        else -> CalendarPane(
+                            vm, folders, notes, selectedDay = calDay, onSelectDay = { calDay = it },
+                            onNote = { openNote(it) }, onOpenHabits = { go(2) },
+                            onOpenTask = { topic -> vm.switchTopic(topic); vm.updatePro(true); go(1) }
                         )
                     }
                 }
@@ -334,7 +346,7 @@ fun App(vm: VM) {
             if (!vm.selecting) Fab(
                 Modifier.align(Alignment.BottomEnd).navigationBarsPadding().padding(end = 18.dp, bottom = 74.dp),
                 onTap = { plus = true },
-                onSwipeUp = { plus = false; if (page == 1 && vm.pro) vm.addTask(deskFolder?.id ?: 0L, "PRIOR") else if (page == 2) { newHabit = true } else quickNote() },
+                onSwipeUp = { plus = false; if (page == 1 && vm.pro) vm.addTask(deskFolder?.id ?: 0L, "PRIOR") else if (page == 2) { newHabit = true } else if (page == 3) { vm.addTask(deskFolder?.id ?: 0L, "PRIOR", calDay.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()) } else quickNote() },
                 onSwipeLeft = { plus = false; openLast() }
             ) {
                 DropdownMenu(expanded = plus, onDismissRequest = { plus = false }) {
@@ -342,6 +354,24 @@ fun App(vm: VM) {
                         DropdownMenuItem(
                             text = { Text("New habit") }, leadingIcon = { Icon(Icons.Filled.Add, null) },
                             onClick = { plus = false; newHabit = true }
+                        )
+                    } else if (page == 3) {
+                        val dayMs = calDay.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+                        DropdownMenuItem(
+                            text = { Text("New task (Prior)") }, leadingIcon = { Icon(Icons.Filled.CheckBox, null) },
+                            onClick = { plus = false; vm.addTask(deskFolder?.id ?: 0L, "PRIOR", dayMs) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("New task (Pro-ier)") }, leadingIcon = { Icon(Icons.Filled.Add, null) },
+                            onClick = { plus = false; vm.addTask(deskFolder?.id ?: 0L, "PROIER", dayMs) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("New note") }, leadingIcon = { Icon(Icons.Filled.Edit, null) },
+                            onClick = { plus = false; newNote(false) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("New checklist") }, leadingIcon = { Icon(Icons.Filled.CheckBox, null) },
+                            onClick = { plus = false; newNote(true) }
                         )
                     } else if (page == 1 && vm.pro) {
                         DropdownMenuItem(
@@ -538,11 +568,15 @@ fun Modifier.tabGesture(onSwipeUp: (() -> Unit)?, onClick: () -> Unit): Modifier
 
 @Composable
 fun BottomBar(sel: Int, onSel: (Int) -> Unit, onDeskSwipeUp: () -> Unit) {
-    val items = listOf(Icons.Filled.Home to "Menu", Icons.Filled.CenterFocusStrong to "State Desk", Icons.Filled.CalendarToday to "Habits")
+    val items = listOf(
+        Icons.Filled.Home to "Menu",
+        Icons.Filled.CenterFocusStrong to "State Desk",
+        Icons.Filled.CalendarToday to "Habits",
+        Icons.Filled.CalendarMonth to "Calendar"
+    )
     Row(
         Modifier.fillMaxWidth().navigationBarsPadding().height(62.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceEvenly
+        verticalAlignment = Alignment.CenterVertically
     ) {
         items.forEachIndexed { i, it ->
             val on = i == sel
@@ -550,11 +584,11 @@ fun BottomBar(sel: Int, onSel: (Int) -> Unit, onDeskSwipeUp: () -> Unit) {
             val c by animateColorAsState(if (on) cs.onBackground else cs.onSurfaceVariant, tween(220), label = "bc")
             val sc by animateFloatAsState(if (on) 1.14f else 1f, spring(dampingRatio = .5f, stiffness = 400f), label = "bs")
             Column(
-                Modifier.widthIn(min = 72.dp).tabGesture(if (i == 1) onDeskSwipeUp else null) { onSel(i) }.padding(vertical = 6.dp),
+                Modifier.weight(1f).tabGesture(if (i == 1) onDeskSwipeUp else null) { onSel(i) }.padding(vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Icon(it.first, it.second, tint = c, modifier = Modifier.size(24.dp).graphicsLayer { scaleX = sc; scaleY = sc })
-                Text(it.second, fontSize = 11.sp, color = c, maxLines = 1)
+                Text(it.second, fontSize = 11.sp, color = c, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
     }
@@ -680,7 +714,7 @@ fun MenuPane(
                         val kids = folders.filter { it.parentId == f.id }
                         val total = list.size + kids.sumOf { k -> notes.count { it.folderId == k.id } }
                         val open = vm.openSections.contains(f.id)
-                        val rot by animateFloatAsState(if (open) 180f else 0f, spring(dampingRatio = .8f, stiffness = 500f), label = "rot")
+                        val rot by animateFloatAsState(if (open) 180f else 0f, spring(dampingRatio = .82f, stiffness = 360f), label = "rot")
                         Column {
                             Row(
                                 Modifier.fillMaxWidth()
@@ -695,8 +729,8 @@ fun MenuPane(
                             }
                             AnimatedVisibility(
                                 visible = open,
-                                enter = expandVertically(tween(240)) + fadeIn(tween(180)),
-                                exit = shrinkVertically(tween(200)) + fadeOut(tween(120))
+                                enter = expandVertically(spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMediumLow)) + fadeIn(tween(220, easing = FastOutSlowInEasing)),
+                                exit = shrinkVertically(spring(dampingRatio = Spring.DampingRatioNoBouncy, stiffness = Spring.StiffnessMedium)) + fadeOut(tween(150, easing = FastOutLinearInEasing))
                             ) {
                                 Column {
                                     FolderGrid(kids, notes, onDesk)
@@ -1085,6 +1119,6 @@ fun SettingsPane(vm: VM, folders: List<Folder>, notes: List<Note>, onImport: () 
             }
         }
 
-        Text("Nizance 0.7", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
+        Text("Nizance 0.9", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
     }
 }

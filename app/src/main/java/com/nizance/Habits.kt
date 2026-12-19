@@ -68,6 +68,7 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -264,7 +265,7 @@ private fun NormalHabitCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit)
     val dueToday = next != null && next == today
     val nextText = if (next == null) "" else if (dueToday) "Due today" else "Next: " + dowNames[next.dayOfWeek.value - 1] + " " + shortFmt.format(next)
 
-    val bw = if (weekly) 42.dp else 46.dp
+    val bw = if (weekly) 44.dp else 46.dp
     val sc = rememberScrollState()
     val stepPx = with(LocalDensity.current) { (bw + 6.dp).toPx() }
     LaunchedEffect(offset, h.period) {
@@ -309,18 +310,19 @@ private fun NormalHabitCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit)
                 val isToday = dt == today
                 Column(Modifier.width(bw), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Column(
-                        Modifier.fillMaxWidth().height(58.dp).clip(RoundedCornerShape(12.dp))
+                        Modifier.fillMaxWidth().height(66.dp).clip(RoundedCornerShape(12.dp))
                             .background(if (sched) cs.primary.copy(alpha = .22f) else Color.Transparent)
                             .then(
                                 if (sched) Modifier.border(1.5.dp, cs.primary, RoundedCornerShape(12.dp))
                                 else if (isToday) Modifier.border(1.dp, cs.outline, RoundedCornerShape(12.dp))
                                 else Modifier
                             ),
-                        horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.Center
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
                     ) {
-                        Text(dowLetters[dt.dayOfWeek.value - 1], fontSize = 10.sp, color = cs.onSurfaceVariant)
+                        Text(dowLetters[dt.dayOfWeek.value - 1], fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, color = cs.onSurfaceVariant)
                         Text(
-                            dt.dayOfMonth.toString(), fontSize = 17.sp,
+                            dt.dayOfMonth.toString(), fontSize = 17.sp, lineHeight = 20.sp, maxLines = 1,
                             fontWeight = if (sched || isToday) FontWeight.Bold else FontWeight.Normal,
                             color = if (sched || isToday) cs.onBackground else cs.onSurfaceVariant
                         )
@@ -353,11 +355,11 @@ private fun Connector(left: Color?, right: Color?, stem: Color?) {
     Canvas(Modifier.fillMaxWidth().height(16.dp)) {
         val w = size.width
         val cx = w / 2f
-        val th = 3.dp.toPx()
-        val y = size.height - th / 2f
-        if (left != null) drawLine(left, Offset(0f, y), Offset(cx, y), strokeWidth = th)
-        if (right != null) drawLine(right, Offset(cx, y), Offset(w, y), strokeWidth = th)
-        if (stem != null) drawLine(stem, Offset(cx, 0f), Offset(cx, y + th / 2f), strokeWidth = th)
+        val th = 2.8.dp.toPx()
+        val y = size.height - th
+        if (left != null) drawLine(left, Offset(0f, y), Offset(cx, y), strokeWidth = th, cap = StrokeCap.Round)
+        if (right != null) drawLine(right, Offset(cx, y), Offset(w, y), strokeWidth = th, cap = StrokeCap.Round)
+        if (stem != null) drawLine(stem, Offset(cx, 1.dp.toPx()), Offset(cx, y), strokeWidth = th, cap = StrokeCap.Round)
     }
 }
 
@@ -453,23 +455,26 @@ private fun RelapseCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> 
                             val isStem = isRel || (isToday && last != null)
                             val stemC = if (!isStem) null
                             else Green.copy(alpha = if (ls?.third == true || rs?.third == true || (isRel && dt == last)) .75f else .38f)
-                            val box = RoundedCornerShape(10.dp)
+                            val box = RoundedCornerShape(12.dp)
                             Column(Modifier.weight(1f)) {
                                 Box(
-                                    Modifier.padding(horizontal = 3.dp).fillMaxWidth().height(46.dp).clip(box)
+                                    Modifier.padding(horizontal = 2.dp).fillMaxWidth().height(56.dp).clip(box)
                                         .background(if (isRel) Green.copy(alpha = .14f) else Color.Transparent)
                                         .then(
-                                            if (isRel) Modifier.border(1.5.dp, Green.copy(alpha = .75f), box)
+                                            if (isRel) Modifier.border(1.5.dp, Green.copy(alpha = .8f), box)
                                             else if (isToday) Modifier.border(1.dp, cs.outline, box)
                                             else Modifier
                                         )
                                         .then(if (!future) Modifier.bounceClick { vm.toggleRelapse(h.id, iso) } else Modifier),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text(dowLetters[dt.dayOfWeek.value - 1], fontSize = 9.sp, color = cs.onSurfaceVariant)
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
+                                    ) {
+                                        Text(dowLetters[dt.dayOfWeek.value - 1], fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, color = cs.onSurfaceVariant)
                                         Text(
-                                            dt.dayOfMonth.toString(), fontSize = 16.sp,
+                                            dt.dayOfMonth.toString(), fontSize = 16.sp, lineHeight = 18.sp, maxLines = 1,
                                             fontWeight = if (isRel || isToday) FontWeight.Bold else FontWeight.Normal,
                                             color = if (future) cs.onSurfaceVariant.copy(alpha = .5f) else cs.onBackground
                                         )

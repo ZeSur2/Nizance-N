@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
@@ -39,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -156,8 +158,87 @@ private fun HistoryCard(h: Habit, onStreak: (Habit, Streak) -> Unit) {
                 fontSize = 13.sp, color = cs.onSurfaceVariant
             )
         }
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
+        HistoryGraph(h)
+        Spacer(Modifier.height(12.dp))
         MiniMonth(h)
+    }
+}
+
+/** Visual graph inside History: streak bars for relapse habits, 12-week Mon-Sun heatmap for normal habits. */
+@Composable
+private fun HistoryGraph(h: Habit) {
+    val cs = MaterialTheme.colorScheme
+    val today = LocalDate.now()
+    if (h.mode == "RELAPSE") {
+        val streaks = streaksOf(h, today).take(6)
+        if (streaks.isEmpty()) return
+        val maxD = streaks.maxOf { it.days }.coerceAtLeast(1)
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text("Streak graph", fontSize = 12.sp, color = cs.onSurfaceVariant)
+            streaks.forEach { s ->
+                val cur = s.to == null
+                val frac = (s.days.toFloat() / maxD.toFloat()).coerceIn(0.05f, 1f)
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Box(Modifier.weight(1f).height(10.dp).clip(RoundedCornerShape(5.dp)).background(cs.outline.copy(alpha = .16f))) {
+                        Box(
+                            Modifier.fillMaxWidth(frac).height(10.dp).clip(RoundedCornerShape(5.dp))
+                                .background(if (cur) Clean else Clean.copy(alpha = .45f))
+                        )
+                    }
+                    Text(
+                        "${s.days}d",
+                        fontSize = 11.sp,
+                        fontWeight = if (cur) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (cur) Clean else cs.onSurfaceVariant,
+                        textAlign = TextAlign.End,
+                        modifier = Modifier.width(34.dp)
+                    )
+                }
+            }
+        }
+    } else {
+        val doneSet = remember(h.done) {
+            h.done.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }.toSet()
+        }
+        val thisMon = today.minusDays((today.dayOfWeek.value - 1).toLong())
+        val startMon = thisMon.minusWeeks(11)
+        val last30Start = today.minusDays(29)
+        val last30Done = doneSet.count { !it.isBefore(last30Start) && !it.isAfter(today) }
+        val last30Sched = (0..29).count { h.scheduled(last30Start.plusDays(it.toLong())) }
+        val rateText = if (last30Sched > 0) "Last 30 days: $last30Done / $last30Sched" else "Last 30 days: $last30Done done"
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("12-week graph", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.weight(1f))
+                Text(rateText, fontSize = 11.sp, color = cs.onSurfaceVariant.copy(alpha = .85f))
+            }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp), modifier = Modifier.padding(end = 2.dp)) {
+                    letters.forEach { ch ->
+                        Box(Modifier.height(10.dp), contentAlignment = Alignment.Center) {
+                            Text(ch, fontSize = 7.sp, lineHeight = 8.sp, color = cs.onSurfaceVariant.copy(alpha = .65f))
+                        }
+                    }
+                }
+                for (w in 0 until 12) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        for (d in 0 until 7) {
+                            val dt = startMon.plusDays((w * 7 + d).toLong())
+                            val future = dt.isAfter(today)
+                            val done = doneSet.contains(dt)
+                            val sched = h.scheduled(dt)
+                            val c = when {
+                                future -> Color.Transparent
+                                done -> cs.primary
+                                sched -> cs.outline.copy(alpha = .28f)
+                                else -> cs.outline.copy(alpha = .12f)
+                            }
+                            Box(Modifier.fillMaxWidth().height(10.dp).clip(RoundedCornerShape(3.dp)).background(c))
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

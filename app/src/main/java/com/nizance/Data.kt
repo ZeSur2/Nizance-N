@@ -390,8 +390,8 @@ class VM(app: Application) : AndroidViewModel(app) {
         prefs.edit().putString("tasks", a.toString()).apply()
     }
 
-    fun addTask(topic: Long, kind: String) {
-        tasks.add(TaskList(System.currentTimeMillis(), topic, kind, "", listOf(CItem(false, "")), 0L))
+    fun addTask(topic: Long, kind: String, target: Long = 0L) {
+        tasks.add(TaskList(System.currentTimeMillis(), topic, kind, "", listOf(CItem(false, "")), target))
         persistTasks()
     }
 
@@ -457,7 +457,7 @@ class VM(app: Application) : AndroidViewModel(app) {
     }
 
     // ---------- remembered UI state ----------
-    var page by mutableIntStateOf(prefs.getInt("page", 0))
+    var page by mutableIntStateOf(prefs.getInt("page", 0).coerceIn(0, 3))
         private set
     var menuView by mutableIntStateOf(prefs.getInt("menuView", 0))
         private set
