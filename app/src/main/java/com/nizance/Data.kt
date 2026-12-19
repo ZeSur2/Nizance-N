@@ -138,7 +138,8 @@ val MIG_4_5 = object : Migration(4, 5) {
 /** A habit: period WEEK (days 1..7 = Mon..Sun) or MONTH (days = dates 1..31). done = ISO dates. */
 data class Habit(
     val id: Long, val name: String, val period: String, val days: List<Int>, val done: List<String>,
-    val tag: String = "", val mode: String = "NORMAL", val relapses: List<String> = emptyList()
+    val tag: String = "", val mode: String = "NORMAL", val relapses: List<String> = emptyList(),
+    val noteId: Long = 0L
 )
 
 /** A boxed "sectionized" block inside a note. */
@@ -479,6 +480,24 @@ class VM(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---------- where you stopped writing in each note ----------
+    private val carets = HashMap<Long, Int>().also { m ->
+        try {
+            val o = JSONObject(prefs.getString("carets", "{}") ?: "{}")
+            o.keys().forEach { k -> m[k.toLong()] = o.getInt(k) }
+        } catch (e: Exception) {
+        }
+    }
+
+    fun caretOf(noteId: Long): Int? = carets[noteId]
+
+    fun rememberCaret(noteId: Long, offset: Int) {
+        carets[noteId] = offset
+        val o = JSONObject()
+        carets.forEach { (k, v) -> o.put(k.toString(), v) }
+        prefs.edit().putString("carets", o.toString()).apply()
+    }
+
     // ---------- habits (kept in prefs as JSON) ----------
     val habits = mutableStateListOf<Habit>()
 
@@ -496,7 +515,7 @@ class VM(app: Application) : AndroidViewModel(app) {
                     Habit(
                         o.getLong("id"), o.getString("name"), o.getString("period"),
                         List(da.length()) { da.getInt(it) }, List(dn.length()) { dn.getString(it) },
-                        o.optString("tag"), o.optString("mode", "NORMAL"), rl
+                        o.optString("tag"), o.optString("mode", "NORMAL"), rl, o.optLong("note", 0L)
                     )
                 )
             }
@@ -510,7 +529,7 @@ class VM(app: Application) : AndroidViewModel(app) {
             a.put(
                 JSONObject().put("id", h.id).put("name", h.name).put("period", h.period)
                     .put("days", JSONArray(h.days)).put("done", JSONArray(h.done))
-                    .put("tag", h.tag).put("mode", h.mode).put("relapses", JSONArray(h.relapses))
+                    .put("tag", h.tag).put("mode", h.mode).put("relapses", JSONArray(h.relapses)).put("note", h.noteId)
             )
         }
         prefs.edit().putString("habits", a.toString()).apply()
@@ -527,11 +546,20 @@ class VM(app: Application) : AndroidViewModel(app) {
         persistHabits()
     }
 
+    fun attachHabitNote(id: Long, noteId: Long) {
+        val i = habits.indexOfFirst { it.id == id }
+        if (i < 0) return
+        habits[i] = habits[i].copy(noteId = noteId)
+        persistHabits()
+    }
+
     fun toggleRelapse(id: Long, date: String) {
         val i = habits.indexOfFirst { it.id == id }
         if (i < 0) return
         val h = habits[i]
         val l = h.relapses.toMutableList()
+        // the start day is the anchor of the whole habit: tapping it does nothing
+        if (l.isNotEmpty() && l.sorted().first() == date) return
         if (!l.remove(date)) l.add(date)
         habits[i] = h.copy(relapses = l.sorted())
         persistHabits()

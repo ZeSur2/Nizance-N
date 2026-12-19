@@ -175,6 +175,8 @@ fun App(vm: VM) {
     var settingsOpen by remember { mutableStateOf(false) }
     var newHabit by remember { mutableStateOf(false) }
     var editHabit by remember { mutableStateOf<Habit?>(null) }
+    var pickHabit by remember { mutableStateOf<Habit?>(null) }
+    var historyOpen by remember { mutableStateOf(false) }
     val pager = rememberPagerState(initialPage = vm.page.coerceIn(0, 2), pageCount = { 3 })
     val page = pager.currentPage
     LaunchedEffect(page) { vm.updatePage(page) }
@@ -215,7 +217,14 @@ fun App(vm: VM) {
     val deskSubF = folders.firstOrNull { it.id == vm.deskSub && it.parentId == deskFolder?.id }
     val target = if (page == 1) (deskSubF?.id ?: deskFolder?.id) else null
 
-    fun openNote(n: Note, hl: String = "") {
+    fun openNote(n: Note, hl: List<String> = emptyList()) {
+        val ph = pickHabit
+        if (ph != null) {   // choosing a note to attach to a habit
+            vm.attachHabitNote(ph.id, n.id)
+            pickHabit = null
+            scope.launch { pager.animateScrollToPage(2) }
+            return
+        }
         val f = folders.firstOrNull { it.id == n.folderId }
         if (f != null) {
             val topic = f.parentId ?: f.id
@@ -235,7 +244,7 @@ fun App(vm: VM) {
     fun go(i: Int) { scope.launch { pager.animateScrollToPage(i) } }
     fun hitClick(h: Hit, q: String) {
         when (h.kind) {
-            "NOTE" -> notes.firstOrNull { it.id == h.noteId }?.let { openNote(it, q) }
+            "NOTE" -> notes.firstOrNull { it.id == h.noteId }?.let { openNote(it, h.terms) }
             "TASK" -> { vm.switchTopic(h.topic); vm.updatePro(true); go(1) }
             "HABIT" -> go(2)
             else -> folders.firstOrNull { it.id == h.topic }?.let { f ->
@@ -260,6 +269,7 @@ fun App(vm: VM) {
     BackHandler(enabled = editor == null && vm.selecting) { vm.clearSel() }
     BackHandler(enabled = editor == null && page == 1 && vm.pro && !vm.selecting) { vm.updatePro(false) }
     BackHandler(enabled = settingsOpen && editor == null) { settingsOpen = false }
+    BackHandler(enabled = pickHabit != null && editor == null) { pickHabit = null }
 
     CompositionLocalProvider(LocalSel provides sel) {
     Surface(Modifier.fillMaxSize(), color = cs.background, contentColor = cs.onBackground) {
@@ -288,7 +298,10 @@ fun App(vm: VM) {
                             onNote = { openNote(it) }, onHit = { h, q -> hitClick(h, q) }, onDesk = { f -> vm.setDesk(folder = f.parentId ?: f.id, sub = if (f.parentId != null) f.id else -1L, tag = null); go(1) }
                         )
                         1 -> DeskPane(vm, folders, notes, deskFolder) { openNote(it) }
-                        else -> HabitsPane(vm) { editHabit = it }
+                        else -> HabitsPane(
+                            vm, notes, onEdit = { editHabit = it }, onNote = { openNote(it) },
+                            onAttach = { h -> pickHabit = h; go(0) }, onHistory = { historyOpen = true }
+                        )
                     }
                 }
             }
@@ -379,6 +392,28 @@ fun App(vm: VM) {
                 }
             }
 
+            AnimatedVisibility(
+                visible = historyOpen,
+                enter = slideInHorizontally(tween(240)) { it } + fadeIn(tween(160)),
+                exit = slideOutHorizontally(tween(200)) { it } + fadeOut(tween(120))
+            ) { HabitHistory(vm) { historyOpen = false } }
+
+            AnimatedVisibility(
+                visible = pickHabit != null, modifier = Modifier.align(Alignment.TopCenter),
+                enter = fadeIn(tween(140)) + slideInVertically(tween(180)) { -it / 2 },
+                exit = fadeOut(tween(120))
+            ) {
+                PickBar(
+                    pickHabit?.name ?: "",
+                    onDone = {
+                        val ph = pickHabit
+                        pickHabit = null
+                        if (ph != null) editor = EditorReq(0L, null, false, false, emptyList(), ph.id)
+                    },
+                    onCancel = { pickHabit = null }
+                )
+            }
+
             Crossfade(targetState = editor, animationSpec = tween(180), label = "editor") { req ->
                 if (req != null) {
                     Editor(vm, req, notes.firstOrNull { it.id == req.id }, folders) { editor = null }
@@ -439,6 +474,22 @@ fun App(vm: VM) {
             confirmButton = { TextButton(onClick = { crashClip.setText(AnnotatedString(ct)) }) { Text("Copy error") } },
             dismissButton = { TextButton(onClick = { File(ctx.filesDir, "crash.txt").delete(); crashText = null }) { Text("Dismiss") } }
         )
+    }
+}
+
+@Composable
+fun PickBar(name: String, onDone: () -> Unit, onCancel: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().background(cs.background).topInset().height(60.dp).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, "Cancel") }
+        Text(
+            "Pick a note for " + name, fontSize = 16.sp, fontWeight = FontWeight.Medium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onDone) { Text("Done") }
     }
 }
 
@@ -587,18 +638,23 @@ fun MenuPane(
                     color = cs.onBackground, maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
             }
-            IconButton(onClick = onLast, enabled = canLast) {
-                Icon(Icons.Filled.History, "Back to last note", tint = if (canLast) cs.onBackground else cs.onSurfaceVariant.copy(alpha = .4f))
-            }
             IconButton(onClick = { searching = !searching; if (!searching) query = "" }) {
                 Icon(if (searching) Icons.Filled.Close else Icons.Filled.Search, "Search")
             }
             IconButton(onClick = onSettings) { Icon(Icons.Filled.Settings, "Settings") }
             IconButton(onClick = onMore) { Icon(Icons.Filled.MoreVert, "Topics & folders") }
         }
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val lastN = notes.firstOrNull { it.id == vm.lastNoteId } ?: notes.maxByOrNull { it.created }
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
             Pill("Inbox", view == 1) { view = if (view == 1) 0 else 1 }
             Pill("All", view == 2) { view = if (view == 2) 0 else 2 }
+            if (lastN != null) {
+                val lbl = lastN.title.ifBlank { (lastN.sectionList() + lastN.body).joinToString(" ").trim().ifBlank { "Untitled" } }
+                Pill("↩ " + (if (lbl.length > 14) lbl.take(13) + "…" else lbl), false) { onLast() }
+            }
         }
         Spacer(Modifier.height(6.dp))
         Box(Modifier.weight(1f)) {
@@ -611,7 +667,7 @@ fun MenuPane(
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 150.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(hits.size) { i -> HitRow(hits[i], toks) { onHit(hits[i], q) } }
+                        items(hits.size) { i -> HitRow(hits[i]) { onHit(hits[i], q) } }
                     }
                 view == 1 -> NoteGrid(notes.filter { it.folderId == null }, "MOSAIC", onNote)
                 view == 2 -> NoteGrid(notes, "MOSAIC", onNote)
@@ -842,21 +898,6 @@ private fun DeskBody(
     val shown = if (tag != null) mine.filter { it.shortTitle.trim() == tag } else mine
     val last = notes.firstOrNull { it.id == vm.lastNoteId && ids.contains(it.folderId ?: -1L) }
     Column(Modifier.fillMaxSize()) {
-        if (last != null) {
-            Row(
-                Modifier.padding(horizontal = 16.dp, vertical = 4.dp).fillMaxWidth()
-                    .clip(RoundedCornerShape(look.radius)).background(cs.surface.copy(alpha = look.glass))
-                    .bounceClick { onNote(last) }.padding(horizontal = 16.dp, vertical = 12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("↩ Continue", fontSize = 12.sp, color = cs.onSurfaceVariant)
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    last.title.ifBlank { last.body.trim().lineSequence().firstOrNull().orEmpty().ifBlank { "Untitled" } },
-                    maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 15.sp
-                )
-            }
-        }
         if (sub != null || (showNotes && tags.isNotEmpty())) {
             Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (sub != null) {

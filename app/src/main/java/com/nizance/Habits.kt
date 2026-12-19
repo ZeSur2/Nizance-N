@@ -2,8 +2,18 @@
 
 package com.nizance
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,6 +38,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DatePicker
@@ -49,17 +60,28 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import java.io.File
 import java.time.Instant
 import java.time.LocalDate
 import java.time.YearMonth
@@ -75,38 +97,86 @@ private val dowLetters = listOf("M", "T", "W", "T", "F", "S", "S")
 private val dowNames = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 private val Green = Color(0xFF8CCB8F)
 
-private fun Habit.scheduled(d: LocalDate): Boolean =
+internal fun Habit.scheduled(d: LocalDate): Boolean =
     if (period == "WEEK") days.contains(d.dayOfWeek.value) else days.contains(d.dayOfMonth)
 
 @Composable
-fun HabitsPane(vm: VM, onEdit: (Habit) -> Unit) {
-    Column(Modifier.fillMaxSize().topInset()) {
-        Text(
-            "Habits", fontFamily = titleFont(), fontSize = 26.sp, fontWeight = FontWeight.Medium,
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
-        )
-        if (vm.habits.isEmpty()) {
-            Empty("No habits yet.\nTap + to add one\n(e.g. Vitamin D3 · weekly).")
-        } else {
-            LazyColumn(
-                Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 150.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                items(vm.habits.toList(), key = { it.id }) { h -> HabitCard(vm, h, onEdit) }
+fun HabitsPane(
+    vm: VM, notes: List<Note>, onEdit: (Habit) -> Unit, onNote: (Note) -> Unit,
+    onAttach: (Habit) -> Unit, onHistory: () -> Unit
+) {
+    var focus by remember { mutableStateOf<Long?>(null) }
+    val fh = vm.habits.firstOrNull { it.id == focus }
+    Box(Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxSize().topInset().then(if (fh != null) Modifier.blur(3.dp) else Modifier)) {
+            Row(Modifier.fillMaxWidth().padding(start = 20.dp, end = 16.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Text("Habits", Modifier.weight(1f), fontFamily = titleFont(), fontSize = 26.sp, fontWeight = FontWeight.Medium)
+                Pill("History", false) { onHistory() }
+            }
+            if (vm.habits.isEmpty()) {
+                Empty("No habits yet.\nTap + to add one\n(e.g. Vitamin D3 · weekly).")
+            } else {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 150.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    items(vm.habits.toList(), key = { it.id }) { h -> HabitCard(vm, h, notes, onEdit, onNote) { focus = h.id } }
+                }
+            }
+        }
+        if (fh != null) HabitFocus(vm, fh, notes, onEdit, onNote, onAttach) { focus = null }
+    }
+}
+
+/** Hold a habit: background blurs, the card lifts, and a medium "attach a note" option appears below it. */
+@Composable
+private fun HabitFocus(
+    vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> Unit, onNote: (Note) -> Unit,
+    onAttach: (Habit) -> Unit, onClose: () -> Unit
+) {
+    val cs = MaterialTheme.colorScheme
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    val sc by animateFloatAsState(if (shown) 1.04f else 1f, spring(dampingRatio = .7f, stiffness = 400f), label = "lift")
+    Box(
+        Modifier.fillMaxSize().background(Color.Black.copy(alpha = .38f)).pointerInput(Unit) { detectTapGestures { onClose() } },
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            Modifier.verticalScroll(rememberScrollState()).padding(16.dp)
+                .pointerInput(Unit) { detectTapGestures { } },
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(Modifier.graphicsLayer { scaleX = sc; scaleY = sc }) { HabitCard(vm, h, notes, onEdit, onNote) { } }
+            Spacer(Modifier.height(18.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                BigAction(if (h.noteId != 0L) "Change note" else "Attach a note") { onClose(); onAttach(h) }
+                if (h.noteId != 0L) BigAction("Detach") { vm.attachHabitNote(h.id, 0L); onClose() }
             }
         }
     }
 }
 
 @Composable
-fun HabitCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
-    if (h.mode == "RELAPSE") RelapseCard(vm, h, onEdit) else NormalHabitCard(vm, h, onEdit)
+private fun BigAction(text: String, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(16.dp)
+    Box(
+        Modifier.bounceClick(onClick = onClick).clip(shape).background(cs.surface)
+            .border(1.dp, cs.outline.copy(alpha = .5f), shape).padding(horizontal = 22.dp, vertical = 14.dp)
+    ) { Text(text, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = cs.onSurface) }
 }
 
-/** Small tag label (like a note's short title) + name + menu. */
 @Composable
-private fun HabitTop(h: Habit, vm: VM, onEdit: (Habit) -> Unit) {
+fun HabitCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> Unit, onNote: (Note) -> Unit, onLong: () -> Unit) {
+    if (h.mode == "RELAPSE") RelapseCard(vm, h, notes, onEdit, onNote, onLong)
+    else NormalHabitCard(vm, h, notes, onEdit, onNote, onLong)
+}
+
+/** Tag label + name + (note icon) + menu. */
+@Composable
+private fun HabitTop(h: Habit, vm: VM, onEdit: (Habit) -> Unit, hasNote: Boolean, noteOpen: Boolean, onToggleNote: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val look = LocalLook.current
     var menu by remember { mutableStateOf(false) }
@@ -115,7 +185,12 @@ private fun HabitTop(h: Habit, vm: VM, onEdit: (Habit) -> Unit) {
             Text(h.tag.uppercase(), fontSize = 10.sp, letterSpacing = .8.sp, fontWeight = FontWeight.SemiBold, color = cs.primary)
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(h.name, fontFamily = look.font, fontSize = 19.sp, fontWeight = FontWeight.Medium, color = cs.onSurface, modifier = Modifier.weight(1f))
+            Text(h.name, Modifier.weight(1f), fontFamily = look.font, fontSize = 19.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+            if (hasNote) {
+                IconButton(onClick = onToggleNote) {
+                    Icon(Icons.Filled.Description, "Attached note", tint = if (noteOpen) cs.onBackground else cs.onSurfaceVariant)
+                }
+            }
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, null, tint = cs.onSurfaceVariant) }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
@@ -128,11 +203,43 @@ private fun HabitTop(h: Habit, vm: VM, onEdit: (Habit) -> Unit) {
 }
 
 @Composable
-private fun NormalHabitCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
+private fun NotePreview(n: Note, onOpen: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val look = LocalLook.current
+    val shape = RoundedCornerShape(12.dp)
+    Column(
+        Modifier.fillMaxWidth().padding(top = 8.dp, end = 10.dp).clip(shape)
+            .background(cs.onBackground.copy(alpha = .06f)).bounceClick(onClick = onOpen)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        if (n.title.isNotBlank()) {
+            Text(n.title, fontFamily = look.font, fontSize = 15.sp, fontWeight = FontWeight.Medium, color = cs.onSurface, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        val body = (n.sectionList() + n.body).joinToString("\n").trim()
+        if (body.isNotBlank()) {
+            Text(body, fontSize = 13.sp, lineHeight = 18.sp, color = cs.onSurfaceVariant, maxLines = 6, overflow = TextOverflow.Ellipsis)
+        }
+        val img = n.imageList.firstOrNull()
+        if (img != null) {
+            AsyncImage(
+                model = File(thumbOf(img)), contentDescription = null, contentScale = ContentScale.Crop,
+                modifier = Modifier.size(44.dp).clip(RoundedCornerShape(8.dp))
+            )
+        }
+    }
+}
+
+@Composable
+private fun NormalHabitCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> Unit, onNote: (Note) -> Unit, onLong: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val look = LocalLook.current
     val shape = RoundedCornerShape(look.radius)
+    val hap = LocalHapticFeedback.current
+    val lp by rememberUpdatedState(onLong)
     var offset by remember { mutableIntStateOf(0) }
+    var showNote by remember { mutableStateOf(false) }
+    val note = notes.firstOrNull { it.id == h.noteId }
     val today = LocalDate.now()
     val weekly = h.period == "WEEK"
 
@@ -167,9 +274,10 @@ private fun NormalHabitCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
     Column(
         Modifier.fillMaxWidth().clip(shape).background(cs.surface.copy(alpha = look.glass))
             .border(1.dp, cs.outline.copy(alpha = .28f), shape)
+            .pointerInput(Unit) { detectTapGestures(onLongPress = { hap.performHapticFeedback(HapticFeedbackType.LongPress); lp() }) }
             .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 14.dp)
     ) {
-        HabitTop(h, vm, onEdit)
+        HabitTop(h, vm, onEdit, note != null, showNote) { showNote = !showNote }
         Text(lastText, fontSize = 13.sp, color = cs.onSurfaceVariant)
         if (nextText.isNotEmpty()) {
             Text(
@@ -177,6 +285,11 @@ private fun NormalHabitCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
                 color = if (dueToday) cs.onBackground else cs.onSurfaceVariant
             )
         }
+        AnimatedVisibility(
+            visible = showNote && note != null,
+            enter = expandVertically(tween(220)) + fadeIn(tween(160)),
+            exit = shrinkVertically(tween(200)) + fadeOut(tween(120))
+        ) { if (note != null) NotePreview(note) { onNote(note) } }
         Row(Modifier.padding(top = 6.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { offset -= 1 }, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous", tint = cs.onSurfaceVariant)
@@ -230,20 +343,47 @@ private fun NormalHabitCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
     }
 }
 
-/** Addiction / bad-habit mode: days since the last relapse, drawn as a connected streak line. */
+/**
+ * Under each day box a connector is drawn like a bracket: it drops from the centre of a relapse day,
+ * runs along under the days of the streak, and rises into the centre of the day that ends it
+ * (today, or the next relapse). A new relapse starts a new line from its own box.
+ */
 @Composable
-private fun RelapseCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
+private fun Connector(left: Color?, right: Color?, stem: Color?) {
+    Canvas(Modifier.fillMaxWidth().height(16.dp)) {
+        val w = size.width
+        val cx = w / 2f
+        val th = 3.dp.toPx()
+        val y = size.height - th / 2f
+        if (left != null) drawLine(left, Offset(0f, y), Offset(cx, y), strokeWidth = th)
+        if (right != null) drawLine(right, Offset(cx, y), Offset(w, y), strokeWidth = th)
+        if (stem != null) drawLine(stem, Offset(cx, 0f), Offset(cx, y + th / 2f), strokeWidth = th)
+    }
+}
+
+/** Addiction / bad-habit mode: days since the last relapse. */
+@Composable
+private fun RelapseCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> Unit, onNote: (Note) -> Unit, onLong: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     val look = LocalLook.current
     val shape = RoundedCornerShape(look.radius)
+    val hap = LocalHapticFeedback.current
+    val lp by rememberUpdatedState(onLong)
     var offset by remember { mutableIntStateOf(0) }
+    var showNote by remember { mutableStateOf(false) }
+    val note = notes.firstOrNull { it.id == h.noteId }
     val today = LocalDate.now()
-    val rel = h.relapses.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }.sortedBy { it.toEpochDay() }
+    val rel = relapseDates(h)
     val relSet = rel.toSet()
     val last = rel.lastOrNull()
     val cur = if (last == null) 0 else ChronoUnit.DAYS.between(last, today).toInt().coerceAtLeast(0)
     var best = cur
     for (k in 1 until rel.size) best = maxOf(best, ChronoUnit.DAYS.between(rel[k - 1], rel[k]).toInt())
+
+    // line segments: relapse -> next relapse (old, dim) and last relapse -> today (current, brighter)
+    val segs = ArrayList<Triple<LocalDate, LocalDate, Boolean>>()
+    for (i in 0 until rel.size - 1) segs.add(Triple(rel[i], rel[i + 1], false))
+    if (last != null && !last.isAfter(today)) segs.add(Triple(last, today, true))
 
     val ym = YearMonth.from(today).plusMonths(offset.toLong())
     val mStart = ym.atDay(1)
@@ -253,9 +393,9 @@ private fun RelapseCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
         val anyBefore = rel.any { !it.isAfter(endDisp) }
         if (!anyBefore || offset > 0) emptyList() else {
             val firstInMonth = rel.firstOrNull { !it.isBefore(mStart) && !it.isAfter(endDisp) }
-            val start = firstInMonth ?: mStart            // streak flowing in from an earlier month -> from day 1
+            val start = firstInMonth ?: mStart
             var end = endDisp
-            if (ChronoUnit.DAYS.between(start, end) < 6) {  // always show at least 7 days
+            if (ChronoUnit.DAYS.between(start, end) < 6) {
                 val cap = start.plusDays(6)
                 end = if (cap.isAfter(mEnd)) mEnd else cap
             }
@@ -267,9 +407,10 @@ private fun RelapseCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
     Column(
         Modifier.fillMaxWidth().clip(shape).background(cs.surface.copy(alpha = look.glass))
             .border(1.dp, cs.outline.copy(alpha = .28f), shape)
+            .pointerInput(Unit) { detectTapGestures(onLongPress = { hap.performHapticFeedback(HapticFeedbackType.LongPress); lp() }) }
             .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 14.dp)
     ) {
-        HabitTop(h, vm, onEdit)
+        HabitTop(h, vm, onEdit, note != null, showNote) { showNote = !showNote }
         Row(verticalAlignment = Alignment.Bottom) {
             Text(cur.toString(), fontSize = 30.sp, fontWeight = FontWeight.Bold, color = cs.onBackground)
             Text(if (cur == 1) "  day" else "  days", fontSize = 14.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(bottom = 5.dp))
@@ -279,6 +420,11 @@ private fun RelapseCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
                 (if (last != null) "  ·  Last " + longFmt.format(last) else ""),
             fontSize = 12.sp, color = cs.onSurfaceVariant
         )
+        AnimatedVisibility(
+            visible = showNote && note != null,
+            enter = expandVertically(tween(220)) + fadeIn(tween(160)),
+            exit = shrinkVertically(tween(200)) + fadeOut(tween(120))
+        ) { if (note != null) NotePreview(note) { onNote(note) } }
         Row(Modifier.padding(top = 6.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = { offset -= 1 }, modifier = Modifier.size(36.dp)) {
                 Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous month", tint = cs.onSurfaceVariant)
@@ -292,17 +438,21 @@ private fun RelapseCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
         if (dates.isEmpty()) {
             Text("Nothing logged in this month.", fontSize = 13.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(vertical = 8.dp))
         } else {
-            Column(Modifier.padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.fillMaxWidth().padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 dates.chunked(7).forEach { row ->
-                    Row {
+                    Row(Modifier.fillMaxWidth()) {
                         row.forEach { dt ->
                             val iso = dt.toString()
                             val isRel = relSet.contains(dt)
                             val future = dt.isAfter(today)
                             val isToday = dt == today
-                            val prev = rel.lastOrNull { !it.isAfter(dt) }
-                            val showLine = rel.isNotEmpty() && !dt.isBefore(rel.first()) && !future
-                            val activeStreak = prev != null && prev == last
+                            val ls = segs.firstOrNull { dt.isAfter(it.first) && !dt.isAfter(it.second) }
+                            val rs = segs.firstOrNull { !dt.isBefore(it.first) && dt.isBefore(it.second) }
+                            val leftC = if (ls == null || future) null else Green.copy(alpha = if (ls.third) .75f else .38f)
+                            val rightC = if (rs == null || future) null else Green.copy(alpha = if (rs.third) .75f else .38f)
+                            val isStem = isRel || (isToday && last != null)
+                            val stemC = if (!isStem) null
+                            else Green.copy(alpha = if (ls?.third == true || rs?.third == true || (isRel && dt == last)) .75f else .38f)
                             val box = RoundedCornerShape(10.dp)
                             Column(Modifier.weight(1f)) {
                                 Box(
@@ -325,12 +475,7 @@ private fun RelapseCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
                                         )
                                     }
                                 }
-                                Spacer(Modifier.height(4.dp))
-                                // the line runs under consecutive boxes, so a streak reads as one connected bar
-                                Box(
-                                    Modifier.fillMaxWidth().height(3.dp)
-                                        .background(if (showLine) Green.copy(alpha = if (activeStreak) .75f else .35f) else Color.Transparent)
-                                )
+                                Connector(leftC, rightC, stemC)
                             }
                         }
                         repeat(7 - row.size) { Spacer(Modifier.weight(1f)) }
@@ -338,8 +483,8 @@ private fun RelapseCard(vm: VM, h: Habit, onEdit: (Habit) -> Unit) {
                 }
             }
             Text(
-                "Tap a day to log a relapse · tap it again to undo", fontSize = 11.sp,
-                color = cs.onSurfaceVariant.copy(alpha = .7f), modifier = Modifier.padding(top = 8.dp)
+                "Tap a day to log a relapse · tap it again to undo (the start day stays)", fontSize = 11.sp,
+                color = cs.onSurfaceVariant.copy(alpha = .7f), modifier = Modifier.padding(top = 6.dp)
             )
         }
     }
@@ -360,44 +505,47 @@ private fun DayChip(label: String, on: Boolean, onClick: () -> Unit) {
 @Composable
 fun HabitDialog(initial: Habit?, onDismiss: () -> Unit, onSave: (Habit) -> Unit) {
     val cs = MaterialTheme.colorScheme
+    val todayD = LocalDate.now()
     var tag by remember { mutableStateOf(initial?.tag ?: "") }
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var period by remember { mutableStateOf(initial?.period ?: "WEEK") }
     var days by remember { mutableStateOf(initial?.days ?: emptyList<Int>()) }
-    var startDate by remember { mutableStateOf<LocalDate?>(null) }
+    // for an existing addiction habit this is its start date, so it can be corrected later
+    var startDate by remember {
+        mutableStateOf<LocalDate?>(initial?.relapses?.firstOrNull()?.let { runCatching { LocalDate.parse(it) }.getOrNull() })
+    }
     var picking by remember { mutableStateOf(false) }
     val tagKey = tag.trim().lowercase()
     val relapse = tagKey == "addiction" || tagKey == "bad habit"
-    val existingRelapse = initial?.mode == "RELAPSE" && relapse
     val suggestions = if (tagKey.isEmpty()) emptyList() else listOf("Addiction", "Bad habit").filter { it.lowercase().startsWith(tagKey) && it.lowercase() != tagKey }
-    val todayD = LocalDate.now()
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(if (initial == null) "New habit" else "Edit habit") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Field(
                     tag, { tag = it }, "Short title · tag",
                     TextStyle(color = cs.primary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 1.sp),
                     Modifier.fillMaxWidth(), singleLine = true
                 )
                 if (suggestions.isNotEmpty()) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         suggestions.forEach { s -> DayChip(s, false) { tag = s } }
                     }
                 }
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Habit name") }, singleLine = true)
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it }, label = { Text("Habit name") },
+                    singleLine = true, modifier = Modifier.fillMaxWidth()
+                )
                 if (relapse) {
-                    if (!existingRelapse) {
-                        Text("When was the last relapse?", fontSize = 13.sp, color = cs.onSurfaceVariant)
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Pill("Today", startDate == todayD) { startDate = todayD }
-                            val picked = startDate != null && startDate != todayD
-                            Pill(startDate?.let { sd -> if (picked) shortFmt.format(sd) else null } ?: "Pick a date", picked) { picking = true }
-                        }
+                    Text(if (initial?.mode == "RELAPSE") "Start date (first relapse)" else "When was the last relapse?", fontSize = 13.sp, color = cs.onSurfaceVariant)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        val picked = startDate != null && startDate != todayD
+                        Pill("Today", startDate == todayD) { startDate = todayD }
+                        Pill(startDate?.let { sd -> if (picked) longFmt.format(sd) else null } ?: "Pick a date", picked) { picking = true }
                     }
                 } else {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Pill("Weekly", period == "WEEK") { if (period != "WEEK") { period = "WEEK"; days = emptyList() } }
                         Pill("Monthly", period == "MONTH") { if (period != "MONTH") { period = "MONTH"; days = emptyList() } }
                     }
@@ -417,18 +565,20 @@ fun HabitDialog(initial: Habit?, onDismiss: () -> Unit, onSave: (Habit) -> Unit)
             }
         },
         confirmButton = {
-            val canSave = name.isNotBlank() && (if (relapse) (existingRelapse || startDate != null) else days.isNotEmpty())
+            val canSave = name.isNotBlank() && (if (relapse) startDate != null else days.isNotEmpty())
             TextButton(
                 enabled = canSave,
                 onClick = {
                     val rl: List<String> = if (relapse) {
-                        if (existingRelapse) (initial?.relapses ?: emptyList()) else listOf((startDate ?: todayD).toString())
+                        val sd = (startDate ?: todayD).toString()
+                        val rest = (initial?.relapses ?: emptyList()).drop(1).filter { it > sd }
+                        listOf(sd) + rest
                     } else emptyList()
                     onSave(
                         Habit(
                             initial?.id ?: System.currentTimeMillis(), name.trim(), if (relapse) "WEEK" else period,
                             if (relapse) emptyList() else days, initial?.done ?: emptyList(),
-                            tag.trim(), if (relapse) "RELAPSE" else "NORMAL", rl
+                            tag.trim(), if (relapse) "RELAPSE" else "NORMAL", rl, initial?.noteId ?: 0L
                         )
                     )
                 }
@@ -439,8 +589,9 @@ fun HabitDialog(initial: Habit?, onDismiss: () -> Unit, onSave: (Habit) -> Unit)
     if (picking) {
         val nowUtc = todayD.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
         val yr = todayD.year
+        val initMs = startDate?.atStartOfDay(ZoneOffset.UTC)?.toInstant()?.toEpochMilli() ?: nowUtc
         val st = rememberDatePickerState(
-            initialSelectedDateMillis = nowUtc,
+            initialSelectedDateMillis = initMs,
             yearRange = (yr - 6)..yr,
             selectableDates = object : SelectableDates {
                 override fun isSelectableDate(utcTimeMillis: Long): Boolean = utcTimeMillis <= nowUtc

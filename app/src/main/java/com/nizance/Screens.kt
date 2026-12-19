@@ -13,6 +13,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.gestures.animateScrollBy
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.material.icons.filled.KeyboardDoubleArrowDown
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -180,7 +188,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
-data class EditorReq(val id: Long, val folderId: Long?, val quick: Boolean, val list: Boolean, val hl: String = "")
+data class EditorReq(
+    val id: Long, val folderId: Long?, val quick: Boolean, val list: Boolean,
+    val hl: List<String> = emptyList(), val attachHabit: Long = 0L
+)
 data class TabSpec(val emoji: String?, val label: String)
 data class FolderDlg(val folder: Folder?, val parent: Long?)
 
@@ -357,8 +368,11 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
     var bodyFocus by remember { mutableStateOf(false) }
     val imeOpen = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     val clipboard = LocalClipboardManager.current
-    val hlToks = remember(req.hl) { searchTokens(req.hl) }
-    val hlTf = remember(hlToks) { highlightTransform(hlToks) }
+    val hlToks = req.hl
+    var flash by remember { mutableIntStateOf(if (hlToks.isEmpty()) 0 else 20) }
+    val hlTf = remember(hlToks, flash) { highlightTransform(hlToks, flash / 20f) }
+    var scrolledToHit by remember { mutableStateOf(false) }
+    var bodyRootY by remember { mutableFloatStateOf(0f) }
     val expanded = remember { mutableStateListOf<Long>() }
     var smartRange by remember { mutableStateOf<TextRange?>(null) }
     fun applySel(r: TextRange) {
@@ -370,9 +384,14 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
     var manage by remember { mutableStateOf(false) }
     val scroll = rememberScrollState()
     var viewportH by remember { mutableIntStateOf(0) }
-    var fieldTop by remember { mutableIntStateOf(0) }
+    val caret = remember { CaretCtl(scroll) }
     val idNow by rememberUpdatedState(id)
-    LaunchedEffect(id) { if (id > 0L) vm.setEditing(id) }
+    LaunchedEffect(id) {
+        if (id > 0L) {
+            vm.setEditing(id)
+            if (req.attachHabit != 0L) vm.attachHabitNote(req.attachHabit, id)   // note created from a habit
+        }
+    }
     DisposableEffect(Unit) { onDispose { vm.clearEditing(idNow) } }
 
     // Autosave 450ms after the last change.
@@ -393,20 +412,52 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
     }
     // keep the text field in sync when the body changes from outside (sectionize / unsection)
     LaunchedEffect(d.body) { if (tfv.text != d.body) tfv = TextFieldValue(d.body, TextRange(d.body.length)) }
-    // auto-scroll so the caret never hides under the keyboard (plain ScrollState maths, fully guarded)
-    LaunchedEffect(tfv.selection, tfv.text, lay, imeOpen, bodyFocus, viewportH) {
+    // keep the caret above the keyboard. It follows the caret of whichever field you are typing in,
+    // and only reacts to real caret/text changes (never to a stale caret when a field is first tapped).
+    LaunchedEffect(tfv.selection, tfv.text, lay, caret.height) {
         try {
             val l = lay ?: return@LaunchedEffect
-            if (!bodyFocus || !tfv.selection.collapsed || viewportH <= 0) return@LaunchedEffect
+            if (!bodyFocus || !tfv.selection.collapsed) return@LaunchedEffect
             val end = tfv.selection.end
             if (end < 0 || end > l.layoutInput.text.length) return@LaunchedEffect
             delay(60)
             val r = l.getCursorRect(end)
-            val margin = 56
-            val bottom = fieldTop + r.bottom.toInt() + margin
-            val top = fieldTop + r.top.toInt() - margin
-            if (bottom > scroll.value + viewportH) scroll.animateScrollTo((bottom - viewportH).coerceAtLeast(0))
-            else if (top < scroll.value) scroll.animateScrollTo(top.coerceAtLeast(0))
+            caret.follow(bodyRootY, r.top, r.bottom)
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+        }
+    }
+    // remember where you stopped writing (survives closing the app)
+    LaunchedEffect(tfv.selection) {
+        if (bodyFocus && id > 0L && tfv.selection.collapsed) {
+            delay(500)
+            vm.rememberCaret(id, tfv.selection.end)
+        }
+    }
+    // arriving from search: hold the highlight, then fade it out over ~2 seconds
+    LaunchedEffect(hlToks) {
+        if (hlToks.isNotEmpty()) {
+            delay(900)
+            for (st in 19 downTo 0) { flash = st; delay(70) }
+        }
+    }
+    // ...and glide to the first match
+    LaunchedEffect(hlToks, lay) {
+        val l = lay ?: return@LaunchedEffect
+        if (hlToks.isEmpty() || scrolledToHit) return@LaunchedEffect
+        scrolledToHit = true
+        val low = d.body.lowercase()
+        if (low.length != d.body.length) return@LaunchedEffect
+        var best = -1
+        for (t in hlToks) {
+            val i = low.indexOf(t)
+            if (i >= 0 && (best < 0 || i < best)) best = i
+        }
+        if (best < 0) return@LaunchedEffect
+        delay(350)
+        try {
+            val r = l.getBoundingBox(best.coerceAtMost(l.layoutInput.text.length - 1).coerceAtLeast(0))
+            scroll.animateScrollBy(bodyRootY + r.top - (caret.topRoot + 140f))
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
         }
@@ -468,8 +519,12 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
         }
 
         Box(Modifier.weight(1f)) {
+        CompositionLocalProvider(LocalCaret provides caret) {
         Column(
-            Modifier.fillMaxSize().onSizeChanged { viewportH = it.height }.verticalScroll(scroll).padding(horizontal = 20.dp),
+            Modifier.fillMaxSize()
+                .onSizeChanged { viewportH = it.height; caret.height = it.height }
+                .onGloballyPositioned { caret.topRoot = it.positionInRoot().y }
+                .verticalScroll(scroll).padding(horizontal = 20.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             val imgs = d.imageList
@@ -529,8 +584,8 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
                                 expanded.contains(sc.id), expanded.isEmpty(), hlToks,
                                 onName = { nm -> d = d.copy(sections = secs.mapIndexed { k, x -> if (k == i) x.copy(name = nm) else x }.toSectionJson()) },
                                 onCopy = { clipboard.setText(AnnotatedString(sc.text)) },
-                                // unsection keeps the text exactly where it was (between its neighbours)
-                                onUnsection = { d = d.copy(sections = secs.mapIndexed { k, x -> if (k == i) x.copy(plain = true) else x }.toSectionJson()) },
+                                // unsection / make-section flips this block in place, so it keeps its position
+                                onUnsection = { d = d.copy(sections = secs.mapIndexed { k, x -> if (k == i) x.copy(plain = !x.plain) else x }.toSectionJson()) },
                                 onDelete = { d = d.copy(sections = secs.filterIndexed { k, _ -> k != i }.toSectionJson()) },
                                 onMode = { m -> d = d.copy(secMode = m) },
                                 onToggle = { if (!expanded.remove(sc.id)) expanded.add(sc.id) },
@@ -602,7 +657,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
                                 }
                             }
                         }
-                        .focusRequester(bodyFr).onGloballyPositioned { fieldTop = it.positionInParent().y.roundToInt() }
+                        .focusRequester(bodyFr).onGloballyPositioned { bodyRootY = it.positionInRoot().y }
                         .onFocusChanged { bodyFocus = it.isFocused },
                     decorationBox = { inner ->
                         Box {
@@ -616,6 +671,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
                 )
             }
         }
+        }
         androidx.compose.animation.AnimatedVisibility(
             visible = scroll.canScrollForward && !imeOpen,
             modifier = Modifier.align(Alignment.BottomEnd).padding(end = 16.dp, bottom = 12.dp),
@@ -624,9 +680,31 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
             Box(
                 Modifier.size(44.dp).shadow(6.dp, CircleShape).clip(CircleShape).background(cs.surface)
                     .border(1.dp, cs.outline.copy(alpha = .4f), CircleShape)
-                    .bounceClick { scope.launch { scroll.animateScrollTo(scroll.maxValue) } },
+                    .bounceClick(onLong = { scope.launch { scroll.animateScrollTo(scroll.maxValue) } }) {
+                        // tap: back to exactly where you stopped writing, keyboard open. Hold: all the way down.
+                        scope.launch {
+                            if (d.isList) {
+                                scroll.animateScrollTo(scroll.maxValue)
+                            } else {
+                                try {
+                                    val len = tfv.text.length
+                                    val c = (vm.caretOf(id) ?: len).coerceIn(0, len)
+                                    tfv = tfv.copy(selection = TextRange(c))
+                                    bodyFr.requestFocus()
+                                    delay(280)
+                                    val l = lay
+                                    if (l != null) {
+                                        val r = l.getCursorRect(c.coerceAtMost(l.layoutInput.text.length))
+                                        caret.follow(bodyRootY, r.top, r.bottom)
+                                    }
+                                } catch (e: Exception) {
+                                    if (e is kotlinx.coroutines.CancellationException) throw e
+                                }
+                            }
+                        }
+                    },
                 contentAlignment = Alignment.Center
-            ) { Icon(Icons.Filled.KeyboardArrowDown, "Scroll to bottom") }
+            ) { Icon(Icons.Filled.KeyboardDoubleArrowDown, "Back to where you stopped (hold for bottom)") }
         }
         }
 
@@ -730,11 +808,72 @@ fun Checklist(body: String, onBody: (String) -> Unit) {
 // =====================================================================
 //  Sectionized box · Move dialog
 // =====================================================================
+/** Lets any field inside the editor's scroll area keep its caret visible above the keyboard. */
+class CaretCtl(val scroll: ScrollState) {
+    var topRoot by mutableFloatStateOf(0f)
+    var height by mutableIntStateOf(0)
+
+    suspend fun follow(fieldRootY: Float, caretTop: Float, caretBottom: Float) {
+        val top = fieldRootY + caretTop
+        val bottom = fieldRootY + caretBottom
+        val viewBottom = topRoot + height
+        val margin = 72f
+        val delta = if (bottom + margin > viewBottom) bottom + margin - viewBottom
+        else if (top - margin < topRoot) top - margin - topRoot
+        else 0f
+        if (delta != 0f) scroll.animateScrollBy(delta)
+    }
+}
+
+val LocalCaret = compositionLocalOf<CaretCtl?> { null }
+
+/** Text field (for sections / plain blocks) that follows its caret like the main note field does. */
+@Composable
+fun EditField(
+    value: String, onChange: (String) -> Unit, hint: String, style: TextStyle,
+    modifier: Modifier = Modifier, vt: VisualTransformation = VisualTransformation.None
+) {
+    val cs = MaterialTheme.colorScheme
+    val caret = LocalCaret.current
+    var tfv by remember { mutableStateOf(TextFieldValue(value)) }
+    var lay by remember { mutableStateOf<TextLayoutResult?>(null) }
+    var rootY by remember { mutableFloatStateOf(0f) }
+    var focused by remember { mutableStateOf(false) }
+    LaunchedEffect(value) { if (tfv.text != value) tfv = TextFieldValue(value, TextRange(value.length)) }
+    LaunchedEffect(tfv.selection, tfv.text, lay, caret?.height) {
+        try {
+            val c = caret ?: return@LaunchedEffect
+            val l = lay ?: return@LaunchedEffect
+            if (!focused || !tfv.selection.collapsed) return@LaunchedEffect
+            val end = tfv.selection.end
+            if (end < 0 || end > l.layoutInput.text.length) return@LaunchedEffect
+            delay(60)
+            val r = l.getCursorRect(end)
+            c.follow(rootY, r.top, r.bottom)
+        } catch (e: Exception) {
+            if (e is kotlinx.coroutines.CancellationException) throw e
+        }
+    }
+    BasicTextField(
+        value = tfv,
+        onValueChange = { tfv = it; if (it.text != value) onChange(it.text) },
+        textStyle = style, cursorBrush = SolidColor(cs.primary),
+        onTextLayout = { lay = it }, visualTransformation = vt,
+        modifier = modifier.onGloballyPositioned { rootY = it.positionInRoot().y }.onFocusChanged { focused = it.isFocused },
+        decorationBox = { inner ->
+            Box {
+                if (tfv.text.isEmpty()) Text(hint, style = style.copy(color = cs.onSurfaceVariant.copy(alpha = .6f)))
+                inner()
+            }
+        }
+    )
+}
+
 @Composable
 fun PlainBlock(s: Sec, vt: VisualTransformation, onText: (String) -> Unit, onSection: () -> Unit) {
     val cs = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
-        Field(
+        EditField(
             s.text, onText, "Write…", TextStyle(color = cs.onBackground, fontSize = 17.sp, lineHeight = 26.sp),
             Modifier.weight(1f).heightIn(min = 40.dp), vt = vt
         )
@@ -754,7 +893,6 @@ fun SectionBox(
 ) {
     val cs = MaterialTheme.colorScheme
     var m by remember { mutableStateOf(false) }
-    var fm by remember { mutableStateOf(false) }
     val sh by animateFloatAsState(shift * stepPx, spring(stiffness = 600f), label = "shift")
     val rot by animateFloatAsState(if (expanded) 180f else 0f, spring(stiffness = 500f), label = "rot")
     val ds by rememberUpdatedState(onDragStart)
@@ -769,6 +907,7 @@ fun SectionBox(
         Modifier.fillMaxWidth()
             .offset { IntOffset(0, (if (dragging) dragOff else sh).roundToInt()) }
             .zIndex(if (dragging) 1f else 0f)
+            .graphicsLayer { val k = if (dragging) 1.02f else 1f; scaleX = k; scaleY = k }
             .then(if (mini && !expanded) Modifier.height(48.dp) else Modifier)
             .clip(shape).background(cs.onBackground.copy(alpha = if (dragging) .16f else .08f))
             .border(1.dp, cs.outline.copy(alpha = .8f), shape)
@@ -776,32 +915,35 @@ fun SectionBox(
         verticalArrangement = if (mini && !expanded) Arrangement.Center else Arrangement.Top
     ) {
         Row(Modifier.then(if (mini) Modifier.height(46.dp) else Modifier), verticalAlignment = Alignment.CenterVertically) {
-            Field(s.name, onName, if (s.plain) "Text" else "Section " + (index + 1), nameStyle, Modifier.weight(1f), singleLine = true)
+            EditNameField(s.name, onName, if (s.plain) "Text" else "Section " + (index + 1), nameStyle, Modifier.weight(1f))
             if (mini) {
-                // arrow: slide this section open right here so it can be read and edited in place
                 IconButton(onClick = onToggle) {
-                    Icon(Icons.Filled.KeyboardArrowDown, "Expand", tint = cs.onBackground, modifier = Modifier.size(22.dp).rotate(rot))
+                    Icon(Icons.Filled.KeyboardArrowDown, "Open here", tint = cs.onBackground, modifier = Modifier.size(22.dp).rotate(rot))
+                }
+            } else {
+                IconButton(onClick = onCopy) {
+                    Icon(Icons.Filled.ContentCopy, "Copy section", tint = cs.onBackground, modifier = Modifier.size(18.dp))
                 }
             }
+            // the same five options in every mode
             Box {
-                IconButton(onClick = { fm = true }) {
-                    Icon(Icons.Filled.FilterList, "Section order", tint = cs.onBackground, modifier = Modifier.size(18.dp))
+                IconButton(onClick = { m = true }) {
+                    Icon(Icons.Filled.MoreVert, "Section options", tint = cs.onBackground, modifier = Modifier.size(18.dp))
                 }
-                DropdownMenu(expanded = fm, onDismissRequest = { fm = false }) {
-                    listOf(0 to "Normal", 1 to "Custom filter", 2 to "New to Old").forEach { p ->
-                        DropdownMenuItem(
-                            text = { Text((if (mode == p.first) "✓ " else "") + p.second) },
-                            onClick = { fm = false; onMode(p.first) }
-                        )
-                    }
+                DropdownMenu(expanded = m, onDismissRequest = { m = false }) {
+                    DropdownMenuItem(text = { Text("Copy") }, onClick = { m = false; onCopy() })
+                    DropdownMenuItem(text = { Text(if (s.plain) "Make section" else "Edit / Unsection") }, onClick = { m = false; onUnsection() })
+                    DropdownMenuItem(text = { Text("Delete") }, onClick = { m = false; onDelete() })
+                    DropdownMenuItem(text = { Text(if (mini) "Expand" else "Compact") }, onClick = { m = false; onMode(if (mini) 0 else 1) })
+                    DropdownMenuItem(text = { Text((if (mode == 2) "✓ " else "") + "New ↓") }, onClick = { m = false; onMode(if (mode == 2) 0 else 2) })
                 }
             }
             if (mini) {
-                // hold the handle, then drag up or down (collapse open sections first)
+                // touch the handle and move: no long-press needed
                 Box(
-                    Modifier.size(44.dp).then(
+                    Modifier.size(48.dp).then(
                         if (canDrag) Modifier.pointerInput(Unit) {
-                            detectDragGesturesAfterLongPress(
+                            detectDragGestures(
                                 onDragStart = { hap.performHapticFeedback(HapticFeedbackType.LongPress); ds() },
                                 onDrag = { change, amount -> change.consume(); dr(amount.y) },
                                 onDragEnd = { de() },
@@ -811,20 +953,7 @@ fun SectionBox(
                     ),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(Icons.Filled.DragHandle, "Hold and drag to move", tint = cs.onBackground.copy(alpha = if (canDrag) 1f else .3f))
-                }
-            } else {
-                IconButton(onClick = onCopy) {
-                    Icon(Icons.Filled.ContentCopy, "Copy section", tint = cs.onBackground, modifier = Modifier.size(18.dp))
-                }
-                Box {
-                    IconButton(onClick = { m = true }) {
-                        Icon(Icons.Filled.MoreVert, null, tint = cs.onBackground, modifier = Modifier.size(18.dp))
-                    }
-                    DropdownMenu(expanded = m, onDismissRequest = { m = false }) {
-                        DropdownMenuItem(text = { Text("Unsection (keeps its place)") }, onClick = { m = false; onUnsection() })
-                        DropdownMenuItem(text = { Text("Delete section") }, onClick = { m = false; onDelete() })
-                    }
+                    Icon(Icons.Filled.DragHandle, "Drag to move", tint = cs.onBackground.copy(alpha = if (canDrag) 1f else .3f))
                 }
             }
         }
@@ -834,7 +963,7 @@ fun SectionBox(
                 enter = expandVertically(tween(220)) + fadeIn(tween(160)),
                 exit = shrinkVertically(tween(200)) + fadeOut(tween(120))
             ) {
-                Field(s.text, onText, "Text", bodyStyle, Modifier.fillMaxWidth().padding(end = 10.dp, top = 2.dp, bottom = 12.dp))
+                EditField(s.text, onText, "Text", bodyStyle, Modifier.fillMaxWidth().padding(end = 10.dp, top = 2.dp, bottom = 12.dp))
             }
         } else {
             SelectionContainer {
@@ -842,6 +971,11 @@ fun SectionBox(
             }
         }
     }
+}
+
+@Composable
+private fun EditNameField(value: String, onChange: (String) -> Unit, hint: String, style: TextStyle, modifier: Modifier) {
+    Field(value, onChange, hint, style, modifier, singleLine = true)
 }
 
 @Composable
