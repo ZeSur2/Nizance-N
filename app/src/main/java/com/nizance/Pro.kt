@@ -134,7 +134,7 @@ fun TaskCard(vm: VM, t: TaskList, notes: List<Note>, onNote: (Note) -> Unit) {
         val nid = pickFor
         if (uris.isNotEmpty() && nid != 0L) {
             scope.launch {
-                val added = vm.importImages(uris)
+                val added = vm.importMedia(uris)
                 vm.editTask(t.id) { cur -> cur.copy(notes = cur.notes.map { if (it.id == nid) it.copy(images = it.images + added) else it }) }
             }
         }
@@ -214,7 +214,7 @@ fun TaskCard(vm: VM, t: TaskList, notes: List<Note>, onNote: (Note) -> Unit) {
                         ) { Icon(Icons.Filled.AddPhotoAlternate, "Add photo", tint = cs.onSurfaceVariant.copy(alpha = .7f), modifier = Modifier.size(16.dp)) }
                         IconButton(
                             onClick = {
-                                tn.images.forEach { File(it).delete(); File(it.removeSuffix(".jpg") + "_t.jpg").delete() }
+                                tn.images.forEach { File(it).delete(); File(stemOf(it) + "_t.jpg").delete() }
                                 vm.editTask(t.id) { cur -> cur.copy(notes = cur.notes.filter { it.id != tn.id }) }
                             },
                             modifier = Modifier.size(28.dp)

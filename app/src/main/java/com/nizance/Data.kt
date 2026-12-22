@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -139,7 +140,7 @@ val MIG_4_5 = object : Migration(4, 5) {
 data class Habit(
     val id: Long, val name: String, val period: String, val days: List<Int>, val done: List<String>,
     val tag: String = "", val mode: String = "NORMAL", val relapses: List<String> = emptyList(),
-    val noteId: Long = 0L
+    val noteId: Long = 0L, val pinned: Boolean = false
 )
 
 /** A boxed "sectionized" block inside a note. */
@@ -177,8 +178,25 @@ data class TaskList(
 )
 
 fun thumbOf(p: String): String {
-    val t = p.removeSuffix(".jpg") + "_t.jpg"
+    val dot = p.lastIndexOf('.')
+    val slash = p.lastIndexOf('/')
+    val t = if (dot > slash) p.substring(0, dot) + "_t.jpg" else p + "_t.jpg"
     return if (File(t).exists()) t else p
+}
+
+val VIDEO_EXTS = setOf("mp4", "mkv", "webm", "3gp", "m4v", "mov", "avi")
+
+fun isVideoPath(p: String): Boolean {
+    val dot = p.lastIndexOf('.')
+    val slash = p.lastIndexOf('/')
+    if (dot <= slash) return false
+    return p.substring(dot + 1).lowercase() in VIDEO_EXTS
+}
+
+fun stemOf(p: String): String {
+    val dot = p.lastIndexOf('.')
+    val slash = p.lastIndexOf('/')
+    return if (dot > slash) p.substring(0, dot) else p
 }
 
 @Database(entities = [Folder::class, Note::class], version = 5, exportSchema = false)
@@ -274,7 +292,8 @@ class VM(app: Application) : AndroidViewModel(app) {
     fun delete(n: Note) {
         viewModelScope.launch {
             dao.deleteNote(n)
-            n.imageList.forEach { File(it).delete(); File(it.removeSuffix(".jpg") + "_t.jpg").delete() }
+            n.imageList.forEach { File(it).delete(); File(stemOf(it) + "_t.jpg").delete() }
+            pruneDayLinksFor(setOf(n.id))
             if (lastNoteId == n.id) markLast(-1L)
         }
     }
@@ -310,7 +329,8 @@ class VM(app: Application) : AndroidViewModel(app) {
 
     // ---------- Recently Deleted (keeps the 10 newest) ----------
     private fun wipeFiles(n: Note) {
-        n.imageList.forEach { File(it).delete(); File(it.removeSuffix(".jpg") + "_t.jpg").delete() }
+        n.imageList.forEach { File(it).delete(); File(stemOf(it) + "_t.jpg").delete() }
+        pruneDayLinksFor(setOf(n.id))
     }
 
     fun trash(ids: Collection<Long>) {
@@ -480,6 +500,164 @@ class VM(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---------- calendar day links + featured note (persisted, pruned only on hard delete) ----------
+    var dayLinksVer by mutableIntStateOf(0)
+        private set
+    private val dayLinksMap = HashMap<String, MutableList<Long>>().also { m ->
+        try {
+            val o = JSONObject(prefs.getString("dayLinks", "{}") ?: "{}")
+            o.keys().forEach { k ->
+                val a = o.optJSONArray(k) ?: return@forEach
+                val l = ArrayList<Long>()
+                for (i in 0 until a.length()) l.add(a.getLong(i))
+                if (l.isNotEmpty()) m[k] = l
+            }
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun persistDayLinks() {
+        val o = JSONObject()
+        dayLinksMap.forEach { (k, v) -> o.put(k, JSONArray(v)) }
+        prefs.edit().putString("dayLinks", o.toString()).apply()
+        dayLinksVer++
+    }
+
+    fun dayLinksOf(date: String): List<Long> {
+        dayLinksVer
+        return dayLinksMap[date]?.toList() ?: emptyList()
+    }
+
+    fun attachDayNotes(date: String, ids: Collection<Long>) {
+        if (ids.isEmpty()) return
+        val l = dayLinksMap.getOrPut(date) { ArrayList() }
+        ids.forEach { if (!l.contains(it)) l.add(it) }
+        persistDayLinks()
+    }
+
+    fun detachDayNote(date: String, id: Long) {
+        val l = dayLinksMap[date] ?: return
+        l.remove(id)
+        if (l.isEmpty()) dayLinksMap.remove(date)
+        persistDayLinks()
+    }
+
+    fun pruneDayLinksFor(ids: Set<Long>) {
+        if (ids.isEmpty()) return
+        var changed = false
+        val it = dayLinksMap.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            val before = e.value.size
+            e.value.removeAll { ids.contains(it) }
+            if (e.value.size != before) changed = true
+            if (e.value.isEmpty()) it.remove()
+        }
+        var featChanged = false
+        val fit = dayFeatureMap.entries.iterator()
+        while (fit.hasNext()) {
+            val e = fit.next()
+            if (ids.contains(e.value)) { fit.remove(); featChanged = true }
+        }
+        if (changed) persistDayLinks()
+        if (featChanged) persistDayFeature()
+    }
+
+    private val dayFeatureMap = HashMap<String, Long>().also { m ->
+        try {
+            val o = JSONObject(prefs.getString("dayFeature", "{}") ?: "{}")
+            o.keys().forEach { k -> m[k] = o.getLong(k) }
+        } catch (e: Exception) {
+        }
+    }
+
+    private fun persistDayFeature() {
+        val o = JSONObject()
+        dayFeatureMap.forEach { (k, v) -> o.put(k, v) }
+        prefs.edit().putString("dayFeature", o.toString()).apply()
+        dayLinksVer++
+    }
+
+    fun dayFeatureOf(date: String): Long {
+        dayLinksVer
+        return dayFeatureMap[date] ?: 0L
+    }
+
+    fun setDayFeature(date: String, id: Long) {
+        if (id <= 0L) dayFeatureMap.remove(date) else dayFeatureMap[date] = id
+        persistDayFeature()
+    }
+
+    // ---------- calendar / summarizer layout prefs ----------
+    var calRowH by mutableIntStateOf(prefs.getInt("calRowH", 46))
+        private set
+    var sumH by mutableIntStateOf(prefs.getInt("sumH", 0))
+        private set
+    var sumSplit by mutableFloatStateOf(prefs.getFloat("sumSplit", 0.55f))
+        private set
+    var calGrid by mutableStateOf(prefs.getString("calGrid", "MOSAIC") ?: "MOSAIC")
+        private set
+
+    fun updateCalRowH(px: Int) {
+        calRowH = px.coerceIn(28, 72)
+        prefs.edit().putInt("calRowH", calRowH).apply()
+    }
+
+    fun updateSumH(px: Int) {
+        sumH = px.coerceAtLeast(0)
+        prefs.edit().putInt("sumH", sumH).apply()
+    }
+
+    fun updateSumSplit(r: Float) {
+        sumSplit = r.coerceIn(0.28f, 0.72f)
+        prefs.edit().putFloat("sumSplit", sumSplit).apply()
+    }
+
+    fun updateCalGrid(mode: String) {
+        calGrid = mode
+        prefs.edit().putString("calGrid", mode).apply()
+    }
+
+    // ---------- video import (copied as-is into filesDir/img/<nanoTime>.<ext>) ----------
+    suspend fun importVideos(uris: List<Uri>): List<String> =
+        withContext(Dispatchers.IO) {
+            uris.mapNotNull { copyVideo(it) }
+        }
+
+    private fun copyVideo(uri: Uri): String? = try {
+        val app = getApplication<Application>()
+        val cr = app.contentResolver
+        val ext = runCatching {
+            cr.getType(uri)?.substringAfter('/', "")?.lowercase()
+        }.getOrNull().orEmpty().let { if (it == "quicktime") "mov" else if (it == "matroska") "mkv" else it }
+            .ifBlank { "mp4" }
+            .let { if (it in VIDEO_EXTS) it else "mp4" }
+        val dir = File(app.filesDir, "img").apply { mkdirs() }
+        val name = System.nanoTime().toString()
+        val f = File(dir, "$name.$ext")
+        cr.openInputStream(uri)?.use { ins -> FileOutputStream(f).use { o -> ins.copyTo(o) } } ?: return null
+        makeVideoThumb(f)
+        f.absolutePath
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun makeVideoThumb(f: File) {
+        try {
+            val mmr = MediaMetadataRetriever()
+            try {
+                mmr.setDataSource(f.absolutePath)
+                val bmp = mmr.getFrameAtTime(0L) ?: return
+                FileOutputStream(File(f.parentFile, f.name.substringBeforeLast('.') + "_t.jpg")).use {
+                    scaled(bmp, 640).compress(Bitmap.CompressFormat.JPEG, 80, it)
+                }
+            } finally {
+                runCatching { mmr.release() }
+            }
+        } catch (e: Exception) {
+        }
+    }
+
     // ---------- where you stopped writing in each note ----------
     private val carets = HashMap<Long, Int>().also { m ->
         try {
@@ -515,7 +693,8 @@ class VM(app: Application) : AndroidViewModel(app) {
                     Habit(
                         o.getLong("id"), o.getString("name"), o.getString("period"),
                         List(da.length()) { da.getInt(it) }, List(dn.length()) { dn.getString(it) },
-                        o.optString("tag"), o.optString("mode", "NORMAL"), rl, o.optLong("note", 0L)
+                        o.optString("tag"), o.optString("mode", "NORMAL"), rl, o.optLong("note", 0L),
+                        o.optBoolean("pinned", false)
                     )
                 )
             }
@@ -530,6 +709,7 @@ class VM(app: Application) : AndroidViewModel(app) {
                 JSONObject().put("id", h.id).put("name", h.name).put("period", h.period)
                     .put("days", JSONArray(h.days)).put("done", JSONArray(h.done))
                     .put("tag", h.tag).put("mode", h.mode).put("relapses", JSONArray(h.relapses)).put("note", h.noteId)
+                    .put("pinned", h.pinned)
             )
         }
         prefs.edit().putString("habits", a.toString()).apply()
@@ -550,6 +730,13 @@ class VM(app: Application) : AndroidViewModel(app) {
         val i = habits.indexOfFirst { it.id == id }
         if (i < 0) return
         habits[i] = habits[i].copy(noteId = noteId)
+        persistHabits()
+    }
+
+    fun toggleHabitPinned(id: Long) {
+        val i = habits.indexOfFirst { it.id == id }
+        if (i < 0) return
+        habits[i] = habits[i].copy(pinned = !habits[i].pinned)
         persistHabits()
     }
 
@@ -713,9 +900,12 @@ class VM(app: Application) : AndroidViewModel(app) {
                     if (name == "data.json") {
                         json = z.readBytes().toString(Charsets.UTF_8)
                     } else if (name.startsWith("images/") && !e.isDirectory) {
-                        val f = File(dir, System.nanoTime().toString() + ".jpg")
+                        val dot = name.lastIndexOf('.')
+                        val ext = if (dot > name.lastIndexOf('/')) name.substring(dot + 1).lowercase() else "jpg"
+                        val safe = if (ext in VIDEO_EXTS) ext else "jpg"
+                        val f = File(dir, System.nanoTime().toString() + "." + safe)
                         FileOutputStream(f).use { o -> z.copyTo(o) }
-                        makeThumb(f)
+                        if (safe in VIDEO_EXTS) makeVideoThumb(f) else makeThumb(f)
                         imgMap[name] = f.absolutePath
                     }
                     e = z.nextEntry
@@ -794,6 +984,15 @@ class VM(app: Application) : AndroidViewModel(app) {
     /** Copies picked photos into app storage, downscaled (max ~2400px) + JPEG 85 so notes stay light. */
     suspend fun importImages(uris: List<Uri>): List<String> =
         withContext(Dispatchers.IO) { uris.mapNotNull { compress(it) } }
+
+    /** Copies picked photos AND videos: photos go through compress(), videos are copied as-is with a thumb. */
+    suspend fun importMedia(uris: List<Uri>): List<String> =
+        withContext(Dispatchers.IO) {
+            uris.mapNotNull { u ->
+                val type = runCatching { getApplication<Application>().contentResolver.getType(u) }.getOrNull().orEmpty()
+                if (type.startsWith("video/")) copyVideo(u) else compress(u)
+            }
+        }
 
     private fun scaled(b: Bitmap, max: Int): Bitmap {
         val m = maxOf(b.width, b.height)

@@ -50,6 +50,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -182,6 +183,7 @@ fun App(vm: VM) {
     var newHabit by remember { mutableStateOf(false) }
     var editHabit by remember { mutableStateOf<Habit?>(null) }
     var pickHabit by remember { mutableStateOf<Habit?>(null) }
+    var attachDay by remember { mutableStateOf<String?>(null) }
     var historyOpen by remember { mutableStateOf(false) }
     var calDay by remember { mutableStateOf(LocalDate.now()) }
     val pager = rememberPagerState(initialPage = vm.page.coerceIn(0, 3), pageCount = { 4 })
@@ -232,6 +234,11 @@ fun App(vm: VM) {
             scope.launch { pager.animateScrollToPage(2) }
             return
         }
+        val ad = attachDay
+        if (ad != null) {   // multi-select picker for a calendar date
+            vm.toggleNoteSel(n.id)
+            return
+        }
         val f = folders.firstOrNull { it.id == n.folderId }
         if (f != null) {
             val topic = f.parentId ?: f.id
@@ -239,10 +246,10 @@ fun App(vm: VM) {
             if (topic != vm.deskFolder || sub != vm.deskSub) vm.setDesk(folder = topic, sub = sub, tag = null)
         }
         vm.markLast(n.id)
-        editor = EditorReq(n.id, n.folderId, false, n.isList, hl)
+        editor = EditorReq(n.id, n.folderId, false, n.isList, hl, openSeq = System.nanoTime())
     }
-    fun newNote(list: Boolean) { editor = EditorReq(0L, target, false, list) }
-    fun quickNote() { editor = EditorReq(0L, target, true, false) }
+    fun newNote(list: Boolean) { editor = EditorReq(0L, target, false, list, openSeq = System.nanoTime()) }
+    fun quickNote() { editor = EditorReq(0L, target, true, false, openSeq = System.nanoTime()) }
     // last visited note; if none since a fresh start, the most recently created one
     fun openLast() {
         val n = notes.firstOrNull { it.id == vm.lastNoteId } ?: notes.maxByOrNull { it.created }
@@ -272,6 +279,10 @@ fun App(vm: VM) {
         }
     }
 
+    BackHandler(enabled = attachDay != null && editor == null) { attachDay = null; vm.clearSel(); go(3) }
+    BackHandler(enabled = editor == null && page == 1 && !vm.pro && !vm.selecting && !settingsOpen && pickHabit == null && vm.deskSub != -1L) {
+        vm.setDesk(sub = -1L, tag = null)
+    }
     BackHandler(enabled = editor == null && page != 0) { go(0) }
     BackHandler(enabled = editor == null && vm.selecting) { vm.clearSel() }
     BackHandler(enabled = editor == null && page == 1 && vm.pro && !vm.selecting) { vm.updatePro(false) }
@@ -312,22 +323,44 @@ fun App(vm: VM) {
                         else -> CalendarPane(
                             vm, folders, notes, selectedDay = calDay, onSelectDay = { calDay = it },
                             onNote = { openNote(it) }, onOpenHabits = { go(2) },
-                            onOpenTask = { topic -> vm.switchTopic(topic); vm.updatePro(true); go(1) }
+                            onOpenTask = { topic -> vm.switchTopic(topic); vm.updatePro(true); go(1) },
+                            onCreateForDay = { date ->
+                                val iso = date.toString()
+                                editor = EditorReq(0L, null, false, false, attachDay = iso, openSeq = System.nanoTime())
+                            },
+                            onAttachForDay = { date ->
+                                attachDay = date.toString()
+                                vm.clearSel()
+                                go(0)
+                            }
                         )
                     }
                 }
             }
 
             AnimatedVisibility(
-                visible = vm.selecting, modifier = Modifier.align(Alignment.TopCenter),
+                visible = vm.selecting || attachDay != null, modifier = Modifier.align(Alignment.TopCenter),
                 enter = fadeIn(tween(140)) + slideInVertically(tween(180)) { -it / 2 },
                 exit = fadeOut(tween(120))
             ) {
-                SelectionBar(
-                    count = vm.selNotes.size + vm.selFolders.size, canMove = vm.selNotes.isNotEmpty(),
-                    onClose = { vm.clearSel() }, onAll = { vm.selectAllInContext() }, onMove = { moveSel = true },
-                    onExport = { startExport(vm.selFolders.toSet(), vm.selNotes.toSet()) }, onDelete = { confirmDel = true }
-                )
+                val ad = attachDay
+                if (ad != null) {
+                    AttachDayBar(
+                        date = ad,
+                        count = vm.selNotes.size,
+                        onCancel = { attachDay = null; vm.clearSel(); go(3) },
+                        onDone = {
+                            vm.attachDayNotes(ad, vm.selNotes.toList())
+                            attachDay = null; vm.clearSel(); go(3)
+                        }
+                    )
+                } else {
+                    SelectionBar(
+                        count = vm.selNotes.size + vm.selFolders.size, canMove = vm.selNotes.isNotEmpty(),
+                        onClose = { vm.clearSel() }, onAll = { vm.selectAllInContext() }, onMove = { moveSel = true },
+                        onExport = { startExport(vm.selFolders.toSet(), vm.selNotes.toSet()) }, onDelete = { confirmDel = true }
+                    )
+                }
             }
 
             // transparent bottom bar (soft fade so labels stay readable over scrolling content)
@@ -444,7 +477,16 @@ fun App(vm: VM) {
                 )
             }
 
-            Crossfade(targetState = editor, animationSpec = tween(180), label = "editor") { req ->
+            androidx.compose.animation.AnimatedContent(
+                targetState = editor,
+                transitionSpec = {
+                    val enter = androidx.compose.animation.fadeIn(tween(180)) + androidx.compose.animation.scaleIn(tween(180), initialScale = 0.93f)
+                    val exit = androidx.compose.animation.fadeOut(tween(150)) + androidx.compose.animation.scaleOut(tween(150), targetScale = 0.93f)
+                    enter togetherWith exit
+                },
+                contentKey = { it?.openSeq ?: 0L },
+                label = "editor"
+            ) { req ->
                 if (req != null) {
                     Editor(vm, req, notes.firstOrNull { it.id == req.id }, folders) { editor = null }
                 }
@@ -504,6 +546,24 @@ fun App(vm: VM) {
             confirmButton = { TextButton(onClick = { crashClip.setText(AnnotatedString(ct)) }) { Text("Copy error") } },
             dismissButton = { TextButton(onClick = { File(ctx.filesDir, "crash.txt").delete(); crashText = null }) { Text("Dismiss") } }
         )
+    }
+}
+
+
+@Composable
+fun AttachDayBar(date: String, count: Int, onCancel: () -> Unit, onDone: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().background(cs.background).topInset().height(60.dp).padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, "Cancel") }
+        Text(
+            "Attach to $date · $count selected",
+            fontSize = 16.sp, fontWeight = FontWeight.Medium,
+            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f)
+        )
+        TextButton(onClick = onDone) { Text("Done") }
     }
 }
 
@@ -763,7 +823,6 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
     val layouts = listOf("MOSAIC" to "Mosaic", "TILES" to "Tiles", "LIST" to "List", "COMPACT" to "Compact")
     val listState = rememberLazyListState()
     val slop = with(LocalDensity.current) { 8.dp.toPx() }
-    val closeDist = with(LocalDensity.current) { 70.dp.toPx() }
     // the stretchy panel stays open (even across topic changes / app restarts) until pulled closed
     fun setLocked(v: Boolean) {
         vm.updatePanel(v)
@@ -780,28 +839,36 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                     var dx = 0f
                     var dy = 0f
                     var engaged = false
+                    var rejected = false
                     var lastV = if (startLocked) 1f else 0f
                     do {
                         val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        if (ev.changes.isEmpty()) break
                         val ch = ev.changes[0]
                         val pc = ch.positionChange()
                         dx += pc.x
                         dy += pc.y
-                        if (startTop && !engaged && abs(dy) > slop && abs(dy) > abs(dx) * 1.5f) {
-                            engaged = if (!startLocked) dy > 0f else true
+                        if (!rejected && !engaged && abs(dy) > slop) {
+                            if (abs(dy) > abs(dx) * 1.5f) {
+                                if (!startLocked && dy > 0f && startTop) engaged = true
+                                else if (startLocked && (startTop || dy < 0f)) engaged = true
+                                else rejected = true
+                            }
                         }
                         if (engaged) {
                             ch.consume()
                             val h = if (panelPx < 1f) 1f else panelPx
-                            lastV = if (!startLocked) (dy * .7f / h).coerceIn(0f, 1.15f)
+                            lastV = if (!startLocked) (dy * .8f / h).coerceIn(0f, 1.15f)
                             else if (dy < 0f) (1f + dy / h).coerceIn(0f, 1f)
-                            else (1f + dy * .2f / h).coerceAtMost(1.12f)
+                            else (1f + dy * .15f / h).coerceAtMost(1.10f)
                             val v = lastV
                             scope.launch { panel.snapTo(v) }
                         }
                     } while (ev.changes.any { it.pressed })
                     if (engaged) {
-                        val keep = if (!startLocked) lastV > .4f else if (dy < 0f) lastV >= .6f else dy < closeDist
+                        val keep: Boolean = if (!startLocked) lastV >= .75f
+                        else if (dy < 0f) lastV > .65f
+                        else true
                         setLocked(keep)
                     }
                 }
@@ -819,7 +886,12 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                                 Modifier.clip(RoundedCornerShape(22.dp)).bounceClick { pick = true }.padding(horizontal = 14.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(f?.name ?: "Pick a topic", fontFamily = titleFont(), fontSize = 20.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+                                Text(
+                                    f?.name ?: "Pick a topic",
+                                    fontFamily = FontFamily.SansSerif, fontSize = 24.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    letterSpacing = (-0.3).sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                                )
                                 Icon(Icons.Filled.ArrowDropDown, null)
                             }
                             DropdownMenu(expanded = pick, onDismissRequest = { pick = false }) {
@@ -886,17 +958,7 @@ fun DeskPane(vm: VM, folders: List<Folder>, notes: List<Note>, f: Folder?, onNot
                                     Spacer(Modifier.width(4.dp))
                                     Text(if (vm.deskShow) "Hide notes" else "Show notes", fontSize = 13.sp, color = cs.onSurfaceVariant)
                                 }
-                                if (box != null) {
-                                    layouts.forEach { g ->
-                                        val on = box.grid == g.first
-                                        Text(
-                                            (if (on) "✓ " else "") + g.second, fontSize = 13.sp,
-                                            color = if (on) cs.onBackground else cs.onSurfaceVariant,
-                                            fontWeight = if (on) FontWeight.SemiBold else FontWeight.Normal,
-                                            modifier = Modifier.bounceClick { vm.updateFolder(box.copy(grid = g.first)) }.padding(vertical = 5.dp)
-                                        )
-                                    }
-                                }
+                                // layout selectors live in the top-right FilterList menu
                             }
                         }
                     }
@@ -953,14 +1015,24 @@ private fun DeskBody(
         }
         val tiles = if (sub == null) kids else emptyList()
         Box(Modifier.weight(1f)) {
-            if (tiles.isEmpty() && (!showNotes || shown.isEmpty())) {
-                Empty(if (showNotes) "Nothing here yet.\nSwipe up on + to jot something down." else "No folders in this topic yet.\nPull down for Show notes.")
-            } else {
-                NoteGrid(
-                    if (showNotes) shown else emptyList(), box.grid, onNote, state = listState,
-                    tiles = tiles, tileCount = { k -> notes.count { it.folderId == k.id } },
-                    onTile = { k -> vm.setDesk(sub = k.id, tag = null) }
-                )
+            androidx.compose.animation.AnimatedContent(
+                targetState = sub?.id ?: -1L,
+                transitionSpec = {
+                    val enter = androidx.compose.animation.fadeIn(tween(180)) + androidx.compose.animation.scaleIn(tween(180), initialScale = 0.94f)
+                    val exit = androidx.compose.animation.fadeOut(tween(130)) + androidx.compose.animation.scaleOut(tween(130), targetScale = 1.03f)
+                    enter togetherWith exit
+                },
+                label = "desk-sub"
+            ) { _ ->
+                if (tiles.isEmpty() && (!showNotes || shown.isEmpty())) {
+                    Empty(if (showNotes) "Nothing here yet.\nSwipe up on + to jot something down." else "No folders in this topic yet.\nPull down for Show notes.")
+                } else {
+                    NoteGrid(
+                        if (showNotes) shown else emptyList(), box.grid, onNote, state = listState,
+                        tiles = tiles, tileCount = { k -> notes.count { it.folderId == k.id } },
+                        onTile = { k -> vm.setDesk(sub = k.id, tag = null) }
+                    )
+                }
             }
         }
     }
@@ -1119,6 +1191,6 @@ fun SettingsPane(vm: VM, folders: List<Folder>, notes: List<Note>, onImport: () 
             }
         }
 
-        Text("Nizance 0.9", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
+        Text("Nizance 0.9.5", fontSize = 12.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(top = 30.dp))
     }
 }

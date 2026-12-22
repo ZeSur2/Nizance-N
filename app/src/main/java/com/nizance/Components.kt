@@ -60,6 +60,7 @@ import androidx.compose.foundation.lazy.staggeredgrid.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -180,6 +181,16 @@ private fun Pic(p: String, m: Modifier, extra: Int, useThumb: Boolean) {
             model = File(src), contentDescription = null,
             contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()
         )
+        if (isVideoPath(p)) {
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.size(28.dp).clip(CircleShape).background(Color.Black.copy(alpha = .5f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Filled.PlayArrow, "Video", tint = Color.White, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
         if (extra > 0) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .5f)), contentAlignment = Alignment.Center) {
                 Text("+$extra", color = Color.White, fontSize = 20.sp)
@@ -327,12 +338,22 @@ fun FolderTile(k: Folder, count: Int, onClick: () -> Unit) {
                 .bounceClick(onLong = { sel.toggleFolder(k.id) }, onClick = { if (sel.active) sel.toggleFolder(k.id) else onClick() })
                 .clip(shape).background(cs.surface.copy(alpha = look.glass))
                 .border(if (on) 2.dp else 1.dp, if (on) cs.primary else cs.outline.copy(alpha = .28f), shape)
-                .padding((14f * look.tileScale).dp),
-            verticalArrangement = Arrangement.spacedBy((8f * look.tileScale).dp)
+                .padding((10f * look.tileScale).dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy((4f * look.tileScale).dp)
         ) {
             FolderGlyph(Modifier.size(width = (46f * look.iconScale).dp, height = (38f * look.iconScale).dp), cs.primary)
             Text(k.name, fontFamily = look.font, fontSize = (16f * look.tileScale).sp, maxLines = 1, overflow = TextOverflow.Ellipsis, color = cs.onSurface)
-            Text("$count note" + (if (count == 1) "" else "s"), fontSize = (12f * look.tileScale).sp, color = cs.onSurfaceVariant)
+            Spacer(Modifier.height(2.dp))
+            Row(Modifier.fillMaxWidth()) {
+                Text(
+                    "$count note" + (if (count == 1) "" else "s"),
+                    fontSize = (10.5f * look.tileScale).sp,
+                    color = cs.onSurfaceVariant.copy(alpha = .55f),
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.weight(1f))
+            }
         }
         if (on) SelBadge(Modifier.align(Alignment.TopEnd).padding(10.dp))
     }

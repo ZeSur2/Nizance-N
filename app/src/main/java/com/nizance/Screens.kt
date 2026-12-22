@@ -182,6 +182,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.MediaItem
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -190,7 +198,8 @@ import java.io.File
 
 data class EditorReq(
     val id: Long, val folderId: Long?, val quick: Boolean, val list: Boolean,
-    val hl: List<String> = emptyList(), val attachHabit: Long = 0L
+    val hl: List<String> = emptyList(), val attachHabit: Long = 0L,
+    val attachDay: String? = null, val openSeq: Long = 0L
 )
 data class TabSpec(val emoji: String?, val label: String)
 data class FolderDlg(val folder: Folder?, val parent: Long?)
@@ -284,36 +293,41 @@ fun PhotoViewer(paths: List<String>, start: Int, onClose: () -> Unit) {
     var zoomed by remember { mutableStateOf(false) }
     Dialog(onDismissRequest = onClose, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxSize().background(Color.Black)) {
-            HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = !zoomed) { i ->
-                var scale by remember { mutableStateOf(1f) }
-                var off by remember { mutableStateOf(Offset.Zero) }
-                AsyncImage(
-                    model = File(paths[i]), contentDescription = null, contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures(onDoubleTap = {
-                                if (scale > 1f) { scale = 1f; off = Offset.Zero } else scale = 2.5f
-                                zoomed = scale > 1f
-                            })
-                        }
-                        .pointerInput(Unit) {
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                                do {
-                                    val ev = awaitPointerEvent()
-                                    if (ev.changes.size >= 2 || scale > 1f) {
-                                        val z = ev.calculateZoom()
-                                        val pan = ev.calculatePan()
-                                        scale = (scale * z).coerceIn(1f, 5f)
-                                        off = if (scale > 1f) off + pan else Offset.Zero
-                                        zoomed = scale > 1f
-                                        ev.changes.forEach { if (it.positionChanged()) it.consume() }
-                                    }
-                                } while (ev.changes.any { it.pressed })
+            HorizontalPager(pager, Modifier.fillMaxSize(), userScrollEnabled = !zoomed, beyondViewportPageCount = 0) { i ->
+                val p = paths[i]
+                if (isVideoPath(p)) {
+                    VideoPage(p)
+                } else {
+                    var scale by remember { mutableStateOf(1f) }
+                    var off by remember { mutableStateOf(Offset.Zero) }
+                    AsyncImage(
+                        model = File(p), contentDescription = null, contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                            .pointerInput(Unit) {
+                                detectTapGestures(onDoubleTap = {
+                                    if (scale > 1f) { scale = 1f; off = Offset.Zero } else scale = 2.5f
+                                    zoomed = scale > 1f
+                                })
                             }
-                        }
-                        .graphicsLayer { scaleX = scale; scaleY = scale; translationX = off.x; translationY = off.y }
-                )
+                            .pointerInput(Unit) {
+                                awaitEachGesture {
+                                    awaitFirstDown(requireUnconsumed = false)
+                                    do {
+                                        val ev = awaitPointerEvent()
+                                        if (ev.changes.size >= 2 || scale > 1f) {
+                                            val z = ev.calculateZoom()
+                                            val pan = ev.calculatePan()
+                                            scale = (scale * z).coerceIn(1f, 5f)
+                                            off = if (scale > 1f) off + pan else Offset.Zero
+                                            zoomed = scale > 1f
+                                            ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                                        }
+                                    } while (ev.changes.any { it.pressed })
+                                }
+                            }
+                            .graphicsLayer { scaleX = scale; scaleY = scale; translationX = off.x; translationY = off.y }
+                    )
+                }
             }
             Row(Modifier.fillMaxWidth().topInset().padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onClose) { Icon(Icons.Filled.Close, "Close", tint = Color.White) }
@@ -322,6 +336,41 @@ fun PhotoViewer(paths: List<String>, start: Int, onClose: () -> Unit) {
             }
         }
     }
+}
+
+@Composable
+private fun VideoPage(path: String) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current.lifecycle
+    val exo = remember(path) {
+        androidx.media3.exoplayer.ExoPlayer.Builder(ctx).build().apply {
+            setMediaItem(androidx.media3.common.MediaItem.fromUri(File(path).toURI().toString()))
+            prepare()
+            playWhenReady = true
+            repeatMode = androidx.media3.common.Player.REPEAT_MODE_ONE
+        }
+    }
+    androidx.compose.runtime.DisposableEffect(path) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, ev ->
+            if (ev == androidx.lifecycle.Lifecycle.Event.ON_PAUSE) exo.pause()
+            else if (ev == androidx.lifecycle.Lifecycle.Event.ON_RESUME) exo.play()
+        }
+        lifecycle.addObserver(obs)
+        onDispose {
+            lifecycle.removeObserver(obs)
+            exo.release()
+        }
+    }
+    androidx.compose.ui.viewinterop.AndroidView(
+        factory = { c ->
+            androidx.media3.ui.PlayerView(c).apply {
+                player = exo
+                useController = true
+            }
+        },
+        update = { it.player = exo },
+        modifier = Modifier.fillMaxSize()
+    )
 }
 
 // =====================================================================
@@ -402,6 +451,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
         try {
             val nid = withContext(NonCancellable) { vm.saveSafe(snap.copy(id = id)) }
             if (nid > 0L) id = nid
+            if (req.attachDay != null && nid > 0L) vm.attachDayNotes(req.attachDay, listOf(nid))
             saved = snap
         } catch (e: Exception) {
             if (e is kotlinx.coroutines.CancellationException) throw e
@@ -479,7 +529,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
 
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(20)) { uris ->
         if (uris.isNotEmpty()) scope.launch {
-            val added = vm.importImages(uris)
+            val added = vm.importMedia(uris)
             d = d.copy(images = (d.imageList + added).joinToString("\n"))
         }
     }
@@ -709,7 +759,7 @@ fun Editor(vm: VM, req: EditorReq, existing: Note?, folders: List<Folder>, onClo
         }
 
         Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }) {
+            IconButton(onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) }) {
                 Icon(Icons.Filled.AddPhotoAlternate, "Add photos")
             }
             IconButton(onClick = { d = d.copy(colorIdx = (d.colorIdx + 1) % NoteTints.size) }) {

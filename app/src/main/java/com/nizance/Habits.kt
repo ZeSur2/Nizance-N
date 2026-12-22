@@ -40,6 +40,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
@@ -122,7 +123,8 @@ fun HabitsPane(
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 150.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(vm.habits.toList(), key = { it.id }) { h -> HabitCard(vm, h, notes, onEdit, onNote) { focus = h.id } }
+                    val sorted = vm.habits.toList().sortedByDescending { it.pinned }
+                    items(sorted, key = { it.id }) { h -> HabitCard(vm, h, notes, onEdit, onNote) { focus = h.id } }
                 }
             }
         }
@@ -130,7 +132,6 @@ fun HabitsPane(
     }
 }
 
-/** Hold a habit: background blurs, the card lifts, and a medium "attach a note" option appears below it. */
 @Composable
 private fun HabitFocus(
     vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> Unit, onNote: (Note) -> Unit,
@@ -175,26 +176,48 @@ fun HabitCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> Unit, onNo
     else NormalHabitCard(vm, h, notes, onEdit, onNote, onLong)
 }
 
-/** Tag label + name + (note icon) + menu. */
+/** Centered title, tag header above, pin + note icons + ⋮ on the right edge. */
 @Composable
-private fun HabitTop(h: Habit, vm: VM, onEdit: (Habit) -> Unit, hasNote: Boolean, noteOpen: Boolean, onToggleNote: () -> Unit) {
+private fun HabitTop(
+    h: Habit, vm: VM, onEdit: (Habit) -> Unit, hasNote: Boolean, noteOpen: Boolean,
+    onToggleNote: () -> Unit, onToggle: () -> Unit
+) {
     val cs = MaterialTheme.colorScheme
     val look = LocalLook.current
     var menu by remember { mutableStateOf(false) }
-    Column {
-        if (h.tag.isNotBlank()) {
-            Text(h.tag.uppercase(), fontSize = 10.sp, letterSpacing = .8.sp, fontWeight = FontWeight.SemiBold, color = cs.primary)
+    Box(Modifier.fillMaxWidth()) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 48.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            if (h.tag.isNotBlank()) {
+                Text(
+                    h.tag.uppercase(), fontSize = 9.sp, letterSpacing = .8.sp,
+                    fontWeight = FontWeight.SemiBold, color = cs.primary, maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                h.name, fontFamily = look.font, fontSize = 19.sp, lineHeight = 22.sp,
+                fontWeight = FontWeight.Medium, color = cs.onSurface,
+                textAlign = TextAlign.Center, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.bounceClick(onClick = onToggle)
+            )
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(h.name, Modifier.weight(1f), fontFamily = look.font, fontSize = 19.sp, fontWeight = FontWeight.Medium, color = cs.onSurface)
+        Row(Modifier.align(Alignment.CenterEnd), verticalAlignment = Alignment.CenterVertically) {
             if (hasNote) {
-                IconButton(onClick = onToggleNote) {
-                    Icon(Icons.Filled.Description, "Attached note", tint = if (noteOpen) cs.onBackground else cs.onSurfaceVariant)
+                IconButton(onClick = onToggleNote, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.Description, "Attached note", tint = if (noteOpen) cs.onBackground else cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
                 }
             }
+            if (h.pinned) {
+                Icon(Icons.Filled.PushPin, "Pinned", tint = cs.primary, modifier = Modifier.padding(end = 4.dp).size(14.dp))
+            }
             Box {
-                IconButton(onClick = { menu = true }) { Icon(Icons.Filled.MoreVert, null, tint = cs.onSurfaceVariant) }
+                IconButton(onClick = { menu = true }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Filled.MoreVert, null, tint = cs.onSurfaceVariant, modifier = Modifier.size(18.dp))
+                }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text(if (h.pinned) "Unpin" else "Pin to top") }, onClick = { menu = false; vm.toggleHabitPinned(h.id) })
                     DropdownMenuItem(text = { Text("Edit") }, onClick = { menu = false; onEdit(h) })
                     DropdownMenuItem(text = { Text("Delete") }, onClick = { menu = false; vm.deleteHabit(h.id) })
                 }
@@ -231,6 +254,36 @@ private fun NotePreview(n: Note, onOpen: () -> Unit) {
     }
 }
 
+/** Tiny square check button under a scheduled day. */
+@Composable
+private fun DayCheck(done: Boolean, future: Boolean, onClick: () -> Unit) {
+    val cs = MaterialTheme.colorScheme
+    val border = when {
+        future -> cs.onSurfaceVariant.copy(alpha = 0.14f)
+        done -> cs.onBackground
+        else -> cs.onSurfaceVariant.copy(alpha = 0.28f)
+    }
+    val iconTint = when {
+        future -> cs.onSurfaceVariant.copy(alpha = 0.14f)
+        done -> cs.onBackground
+        else -> cs.onSurfaceVariant.copy(alpha = 0.28f)
+    }
+    Box(
+        Modifier
+            .height(32.dp)
+            .clip(RoundedCornerShape(7.dp))
+            .then(if (!future) Modifier.bounceClick(onClick = onClick) else Modifier),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            Modifier.size(26.dp).clip(RoundedCornerShape(7.dp)).border(1.dp, border, RoundedCornerShape(7.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Filled.Check, if (done) "Done" else null, tint = iconTint, modifier = Modifier.size(14.dp))
+        }
+    }
+}
+
 @Composable
 private fun NormalHabitCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> Unit, onNote: (Note) -> Unit, onLong: () -> Unit) {
     val cs = MaterialTheme.colorScheme
@@ -239,6 +292,7 @@ private fun NormalHabitCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit)
     val hap = LocalHapticFeedback.current
     val lp by rememberUpdatedState(onLong)
     var offset by remember { mutableIntStateOf(0) }
+    var expanded by remember { mutableStateOf(false) }
     var showNote by remember { mutableStateOf(false) }
     val note = notes.firstOrNull { it.id == h.noteId }
     val today = LocalDate.now()
@@ -255,6 +309,14 @@ private fun NormalHabitCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit)
         dates = List(ym.lengthOfMonth()) { ym.atDay(it + 1) }
         title = ym.month.getDisplayName(java.time.format.TextStyle.FULL, Locale.getDefault()) + " " + ym.year
     }
+    val shownDates: List<LocalDate> =
+        if (!expanded) (if (weekly) dates else dates.filter { it.dayOfWeek.value >= 1 }.let { all ->
+            val todayIdx = all.indexOfFirst { it == today }
+            if (todayIdx < 0) all.take(7) else {
+                val startMon = today.minusDays((today.dayOfWeek.value - 1).toLong())
+                List(7) { startMon.plusDays(it.toLong()) }.filter { it in all }.ifEmpty { all.take(7) }
+            }
+        }) else dates
 
     val last = h.done.mapNotNull { runCatching { LocalDate.parse(it) }.getOrNull() }.maxByOrNull { it.toEpochDay() }
     val next = (0..400).map { today.plusDays(it.toLong()) }.firstOrNull { h.scheduled(it) && !h.done.contains(it.toString()) }
@@ -265,56 +327,85 @@ private fun NormalHabitCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit)
     val dueToday = next != null && next == today
     val nextText = if (next == null) "" else if (dueToday) "Due today" else "Next: " + dowNames[next.dayOfWeek.value - 1] + " " + shortFmt.format(next)
 
-    val bw = if (weekly) 44.dp else 46.dp
     val sc = rememberScrollState()
-    val stepPx = with(LocalDensity.current) { (bw + 6.dp).toPx() }
-    LaunchedEffect(offset, h.period) {
-        if (!weekly && offset == 0) sc.scrollTo(((today.dayOfMonth - 3).coerceAtLeast(0) * stepPx).roundToInt())
+    val stepPx = with(LocalDensity.current) { (44.dp + 6.dp).toPx() }
+    LaunchedEffect(offset, h.period, expanded) {
+        if (!weekly && expanded && offset == 0) sc.scrollTo(((today.dayOfMonth - 3).coerceAtLeast(0) * stepPx).roundToInt())
     }
 
     Column(
         Modifier.fillMaxWidth().clip(shape).background(cs.surface.copy(alpha = look.glass))
             .border(1.dp, cs.outline.copy(alpha = .28f), shape)
             .pointerInput(Unit) { detectTapGestures(onLongPress = { hap.performHapticFeedback(HapticFeedbackType.LongPress); lp() }) }
-            .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 14.dp)
+            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 12.dp)
     ) {
-        HabitTop(h, vm, onEdit, note != null, showNote) { showNote = !showNote }
-        Text(lastText, fontSize = 13.sp, color = cs.onSurfaceVariant)
-        if (nextText.isNotEmpty()) {
-            Text(
-                nextText, fontSize = 13.sp, fontWeight = if (dueToday) FontWeight.SemiBold else FontWeight.Normal,
-                color = if (dueToday) cs.onBackground else cs.onSurfaceVariant
-            )
+        HabitTop(h, vm, onEdit, note != null, showNote, { showNote = !showNote }) { expanded = !expanded }
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically(spring(dampingRatio = .78f, stiffness = 380f)) + fadeIn(tween(180)),
+            exit = shrinkVertically(spring(dampingRatio = .78f, stiffness = 380f)) + fadeOut(tween(120))
+        ) {
+            Column(Modifier.padding(top = 4.dp)) {
+                Text(lastText, fontSize = 13.sp, color = cs.onSurfaceVariant)
+                if (nextText.isNotEmpty()) {
+                    Text(
+                        nextText, fontSize = 13.sp, fontWeight = if (dueToday) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (dueToday) cs.onBackground else cs.onSurfaceVariant
+                    )
+                }
+            }
         }
         AnimatedVisibility(
             visible = showNote && note != null,
             enter = expandVertically(tween(220)) + fadeIn(tween(160)),
             exit = shrinkVertically(tween(200)) + fadeOut(tween(120))
         ) { if (note != null) NotePreview(note) { onNote(note) } }
-        Row(Modifier.padding(top = 6.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { offset -= 1 }, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous", tint = cs.onSurfaceVariant)
+        if (expanded) {
+            Row(Modifier.padding(top = 6.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { offset -= 1 }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous", tint = cs.onSurfaceVariant)
+                }
+                Text(title, Modifier.weight(1f), fontSize = 14.sp, color = cs.onBackground, textAlign = TextAlign.Center)
+                IconButton(onClick = { offset += 1 }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next", tint = cs.onSurfaceVariant)
+                }
             }
-            Text(title, Modifier.weight(1f), fontSize = 14.sp, color = cs.onBackground, textAlign = TextAlign.Center)
-            IconButton(onClick = { offset += 1 }, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next", tint = cs.onSurfaceVariant)
-            }
+            Spacer(Modifier.height(4.dp))
         }
-        Spacer(Modifier.height(6.dp))
-        Row(Modifier.horizontalScroll(sc), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            dates.forEach { dt ->
-                val sched = h.scheduled(dt)
-                val iso = dt.toString()
-                val done = h.done.contains(iso)
-                val future = dt.isAfter(today)
-                val isToday = dt == today
-                Column(Modifier.width(bw), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (weekly) {
+            SevenDayRow(h, vm, shownDates, today)
+        } else if (expanded) {
+            val rows = padToMonSun(dates).chunked(7)
+            Column(Modifier.padding(end = 10.dp, top = 4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                rows.forEach { week -> SevenDayRow(h, vm, week, today) }
+            }
+        } else {
+            SevenDayRow(h, vm, padToMonSun(shownDates), today)
+        }
+    }
+}
+
+/** Fixed 7 columns, Mon→Sun, full width. Caller pads cells to 7 (nulls) so columns align strictly. */
+@Composable
+private fun SevenDayRow(h: Habit, vm: VM, cells: List<LocalDate?>, today: LocalDate) {
+    val cs = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().padding(end = 6.dp), verticalAlignment = Alignment.Top) {
+        cells.forEach { dt ->
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (dt == null) {
+                    Spacer(Modifier.height(56.dp))
+                } else {
+                    val sched = h.scheduled(dt)
+                    val iso = dt.toString()
+                    val done = h.done.contains(iso)
+                    val future = dt.isAfter(today)
+                    val isToday = dt == today
                     Column(
-                        Modifier.fillMaxWidth().height(66.dp).clip(RoundedCornerShape(12.dp))
+                        Modifier.padding(horizontal = 2.dp).fillMaxWidth().height(56.dp).clip(RoundedCornerShape(10.dp))
                             .background(if (sched) cs.primary.copy(alpha = .22f) else Color.Transparent)
                             .then(
-                                if (sched) Modifier.border(1.5.dp, cs.primary, RoundedCornerShape(12.dp))
-                                else if (isToday) Modifier.border(1.dp, cs.outline, RoundedCornerShape(12.dp))
+                                if (sched) Modifier.border(1.5.dp, cs.primary, RoundedCornerShape(10.dp))
+                                else if (isToday) Modifier.border(1.dp, cs.outline, RoundedCornerShape(10.dp))
                                 else Modifier
                             ),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -328,28 +419,28 @@ private fun NormalHabitCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit)
                         )
                     }
                     if (sched) {
-                        val box = RoundedCornerShape(10.dp)
-                        Box(
-                            Modifier.fillMaxWidth().height(44.dp).clip(box)
-                                .background(if (done) cs.primary else Color.Transparent)
-                                .border(1.5.dp, cs.primary.copy(alpha = if (future) .3f else 1f), box)
-                                .then(if (!future) Modifier.bounceClick { vm.toggleHabitDay(h.id, iso) } else Modifier),
-                            contentAlignment = Alignment.Center
-                        ) { if (done) Icon(Icons.Filled.Check, "Done", tint = cs.onPrimary) }
+                        DayCheck(done = done, future = future) { vm.toggleHabitDay(h.id, iso) }
                     } else {
-                        Spacer(Modifier.height(44.dp))
+                        Spacer(Modifier.height(32.dp))
                     }
                 }
             }
         }
+        repeat(7 - cells.size) { Spacer(Modifier.weight(1f)) }
     }
 }
 
-/**
- * Under each day box a connector is drawn like a bracket: it drops from the centre of a relapse day,
- * runs along under the days of the streak, and rises into the centre of the day that ends it
- * (today, or the next relapse). A new relapse starts a new line from its own box.
- */
+private fun padToMonSun(dates: List<LocalDate>): List<LocalDate?> {
+    if (dates.isEmpty()) return List(7) { null }
+    val first = dates.first()
+    val lead = first.dayOfWeek.value - 1
+    val list = ArrayList<LocalDate?>()
+    repeat(lead) { list.add(null) }
+    list.addAll(dates)
+    while (list.size % 7 != 0) list.add(null)
+    return list
+}
+
 @Composable
 private fun Connector(left: Color?, right: Color?, stem: Color?) {
     Canvas(Modifier.fillMaxWidth().height(16.dp)) {
@@ -363,7 +454,6 @@ private fun Connector(left: Color?, right: Color?, stem: Color?) {
     }
 }
 
-/** Addiction / bad-habit mode: days since the last relapse. */
 @Composable
 private fun RelapseCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> Unit, onNote: (Note) -> Unit, onLong: () -> Unit) {
     val cs = MaterialTheme.colorScheme
@@ -372,6 +462,7 @@ private fun RelapseCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> 
     val hap = LocalHapticFeedback.current
     val lp by rememberUpdatedState(onLong)
     var offset by remember { mutableIntStateOf(0) }
+    var expanded by remember { mutableStateOf(false) }
     var showNote by remember { mutableStateOf(false) }
     val note = notes.firstOrNull { it.id == h.noteId }
     val today = LocalDate.now()
@@ -382,7 +473,6 @@ private fun RelapseCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> 
     var best = cur
     for (k in 1 until rel.size) best = maxOf(best, ChronoUnit.DAYS.between(rel[k - 1], rel[k]).toInt())
 
-    // line segments: relapse -> next relapse (old, dim) and last relapse -> today (current, brighter)
     val segs = ArrayList<Triple<LocalDate, LocalDate, Boolean>>()
     for (i in 0 until rel.size - 1) segs.add(Triple(rel[i], rel[i + 1], false))
     if (last != null && !last.isAfter(today)) segs.add(Triple(last, today, true))
@@ -405,93 +495,164 @@ private fun RelapseCard(vm: VM, h: Habit, notes: List<Note>, onEdit: (Habit) -> 
         }
     }
     val title = ym.month.getDisplayName(java.time.format.TextStyle.FULL, Locale.getDefault()) + " " + ym.year
+    val compactDates: List<LocalDate?> = run {
+        val src = if (dates.isNotEmpty()) dates else rel.ifEmpty { listOf(today) }
+        val anchor = when {
+            src.any { it == today } -> today
+            rel.isNotEmpty() && !rel.last().isAfter(today) -> rel.last()
+            else -> src.last()
+        }
+        val mon = anchor.minusDays((anchor.dayOfWeek.value - 1).toLong())
+        List(7) { mon.plusDays(it.toLong()) }
+    }
 
     Column(
         Modifier.fillMaxWidth().clip(shape).background(cs.surface.copy(alpha = look.glass))
             .border(1.dp, cs.outline.copy(alpha = .28f), shape)
             .pointerInput(Unit) { detectTapGestures(onLongPress = { hap.performHapticFeedback(HapticFeedbackType.LongPress); lp() }) }
-            .padding(start = 16.dp, end = 6.dp, top = 10.dp, bottom = 14.dp)
+            .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 14.dp)
     ) {
-        HabitTop(h, vm, onEdit, note != null, showNote) { showNote = !showNote }
-        Row(verticalAlignment = Alignment.Bottom) {
-            Text(cur.toString(), fontSize = 30.sp, fontWeight = FontWeight.Bold, color = cs.onBackground)
-            Text(if (cur == 1) "  day" else "  days", fontSize = 14.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(bottom = 5.dp))
+        HabitTop(h, vm, onEdit, note != null, showNote, { showNote = !showNote }) { expanded = !expanded }
+        // compact: streak days directly beneath the title, tiny
+        if (!expanded) {
+            Text(
+                cur.toString() + (if (cur == 1) " day" else " days") + " since last relapse",
+                fontSize = 9.5.sp, lineHeight = 12.sp, color = cs.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp), maxLines = 1, overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(6.dp))
+            CompactRelapseRow(h, vm, compactDates, today, relSet)
+        } else {
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(cur.toString(), fontSize = 30.sp, fontWeight = FontWeight.Bold, color = cs.onBackground)
+                Text(if (cur == 1) "  day" else "  days", fontSize = 14.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(bottom = 5.dp))
+            }
+            Text(
+                "Best " + best + (if (best == 1) " day" else " days") + "  ·  Relapses " + rel.size +
+                    (if (last != null) "  ·  Last " + longFmt.format(last) else ""),
+                fontSize = 12.sp, color = cs.onSurfaceVariant
+            )
+            Row(Modifier.padding(top = 6.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = { offset -= 1 }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous month", tint = cs.onSurfaceVariant)
+                }
+                Text(title, Modifier.weight(1f), fontSize = 14.sp, color = cs.onBackground, textAlign = TextAlign.Center)
+                IconButton(onClick = { offset += 1 }, enabled = offset < 0, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next month", tint = cs.onSurfaceVariant.copy(alpha = if (offset < 0) 1f else .3f))
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            if (dates.isEmpty()) {
+                Text("Nothing logged in this month.", fontSize = 13.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(vertical = 8.dp))
+            } else {
+                Column(Modifier.fillMaxWidth().padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    padToMonSun(dates).chunked(7).forEach { row ->
+                        Row(Modifier.fillMaxWidth()) {
+                            row.forEach { dt ->
+                                if (dt == null) {
+                                    Spacer(Modifier.weight(1f))
+                                } else {
+                                    val iso = dt.toString()
+                                    val isRel = relSet.contains(dt)
+                                    val future = dt.isAfter(today)
+                                    val isToday = dt == today
+                                    val ls = segs.firstOrNull { dt.isAfter(it.first) && !dt.isAfter(it.second) }
+                                    val rs = segs.firstOrNull { !dt.isBefore(it.first) && dt.isBefore(it.second) }
+                                    val leftC = if (ls == null || future) null else Green.copy(alpha = if (ls.third) .75f else .38f)
+                                    val rightC = if (rs == null || future) null else Green.copy(alpha = if (rs.third) .75f else .38f)
+                                    val isStem = isRel || (isToday && last != null)
+                                    val stemC = if (!isStem) null
+                                    else Green.copy(alpha = if (ls?.third == true || rs?.third == true || (isRel && dt == last)) .75f else .38f)
+                                    val box = RoundedCornerShape(12.dp)
+                                    Column(Modifier.weight(1f)) {
+                                        Box(
+                                            Modifier.padding(horizontal = 2.dp).fillMaxWidth().height(56.dp).clip(box)
+                                                .background(if (isRel) Green.copy(alpha = .14f) else Color.Transparent)
+                                                .then(
+                                                    if (isRel) Modifier.border(1.5.dp, Green.copy(alpha = .8f), box)
+                                                    else if (isToday) Modifier.border(1.dp, cs.outline, box)
+                                                    else Modifier
+                                                )
+                                                .then(if (!future) Modifier.bounceClick { vm.toggleRelapse(h.id, iso) } else Modifier),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Column(
+                                                horizontalAlignment = Alignment.CenterHorizontally,
+                                                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
+                                            ) {
+                                                Text(dowLetters[dt.dayOfWeek.value - 1], fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, color = cs.onSurfaceVariant)
+                                                Text(
+                                                    dt.dayOfMonth.toString(), fontSize = 16.sp, lineHeight = 18.sp, maxLines = 1,
+                                                    fontWeight = if (isRel || isToday) FontWeight.Bold else FontWeight.Normal,
+                                                    color = if (future) cs.onSurfaceVariant.copy(alpha = .5f) else cs.onBackground
+                                                )
+                                            }
+                                        }
+                                        Connector(leftC, rightC, stemC)
+                                    }
+                                }
+                            }
+                            repeat(7 - row.size) { Spacer(Modifier.weight(1f)) }
+                        }
+                    }
+                }
+                Text(
+                    "Tap a day to log a relapse · tap it again to undo (the start day stays)", fontSize = 11.sp,
+                    color = cs.onSurfaceVariant.copy(alpha = .7f), modifier = Modifier.padding(top = 6.dp)
+                )
+            }
         }
-        Text(
-            "Best " + best + (if (best == 1) " day" else " days") + "  ·  Relapses " + rel.size +
-                (if (last != null) "  ·  Last " + longFmt.format(last) else ""),
-            fontSize = 12.sp, color = cs.onSurfaceVariant
-        )
         AnimatedVisibility(
             visible = showNote && note != null,
             enter = expandVertically(tween(220)) + fadeIn(tween(160)),
             exit = shrinkVertically(tween(200)) + fadeOut(tween(120))
         ) { if (note != null) NotePreview(note) { onNote(note) } }
-        Row(Modifier.padding(top = 6.dp, end = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { offset -= 1 }, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, "Previous month", tint = cs.onSurfaceVariant)
-            }
-            Text(title, Modifier.weight(1f), fontSize = 14.sp, color = cs.onBackground, textAlign = TextAlign.Center)
-            IconButton(onClick = { offset += 1 }, enabled = offset < 0, modifier = Modifier.size(36.dp)) {
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, "Next month", tint = cs.onSurfaceVariant.copy(alpha = if (offset < 0) 1f else .3f))
-            }
-        }
         Spacer(Modifier.height(6.dp))
-        if (dates.isEmpty()) {
-            Text("Nothing logged in this month.", fontSize = 13.sp, color = cs.onSurfaceVariant, modifier = Modifier.padding(vertical = 8.dp))
-        } else {
-            Column(Modifier.fillMaxWidth().padding(end = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                dates.chunked(7).forEach { row ->
-                    Row(Modifier.fillMaxWidth()) {
-                        row.forEach { dt ->
-                            val iso = dt.toString()
-                            val isRel = relSet.contains(dt)
-                            val future = dt.isAfter(today)
-                            val isToday = dt == today
-                            val ls = segs.firstOrNull { dt.isAfter(it.first) && !dt.isAfter(it.second) }
-                            val rs = segs.firstOrNull { !dt.isBefore(it.first) && dt.isBefore(it.second) }
-                            val leftC = if (ls == null || future) null else Green.copy(alpha = if (ls.third) .75f else .38f)
-                            val rightC = if (rs == null || future) null else Green.copy(alpha = if (rs.third) .75f else .38f)
-                            val isStem = isRel || (isToday && last != null)
-                            val stemC = if (!isStem) null
-                            else Green.copy(alpha = if (ls?.third == true || rs?.third == true || (isRel && dt == last)) .75f else .38f)
-                            val box = RoundedCornerShape(12.dp)
-                            Column(Modifier.weight(1f)) {
-                                Box(
-                                    Modifier.padding(horizontal = 2.dp).fillMaxWidth().height(56.dp).clip(box)
-                                        .background(if (isRel) Green.copy(alpha = .14f) else Color.Transparent)
-                                        .then(
-                                            if (isRel) Modifier.border(1.5.dp, Green.copy(alpha = .8f), box)
-                                            else if (isToday) Modifier.border(1.dp, cs.outline, box)
-                                            else Modifier
-                                        )
-                                        .then(if (!future) Modifier.bounceClick { vm.toggleRelapse(h.id, iso) } else Modifier),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
-                                    ) {
-                                        Text(dowLetters[dt.dayOfWeek.value - 1], fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, color = cs.onSurfaceVariant)
-                                        Text(
-                                            dt.dayOfMonth.toString(), fontSize = 16.sp, lineHeight = 18.sp, maxLines = 1,
-                                            fontWeight = if (isRel || isToday) FontWeight.Bold else FontWeight.Normal,
-                                            color = if (future) cs.onSurfaceVariant.copy(alpha = .5f) else cs.onBackground
-                                        )
-                                    }
-                                }
-                                Connector(leftC, rightC, stemC)
-                            }
+    }
+}
+
+/** Compact relapse strip: one Mon-Sun row, no stats or month switcher. Tap to log/undo. */
+@Composable
+private fun CompactRelapseRow(h: Habit, vm: VM, cells: List<LocalDate?>, today: LocalDate, relSet: Set<LocalDate>) {
+    val cs = MaterialTheme.colorScheme
+    Row(Modifier.fillMaxWidth().padding(end = 6.dp), verticalAlignment = Alignment.Top) {
+        cells.forEach { dt ->
+            Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (dt == null) {
+                    Spacer(Modifier.height(46.dp))
+                } else {
+                    val iso = dt.toString()
+                    val isRel = relSet.contains(dt)
+                    val future = dt.isAfter(today)
+                    val isToday = dt == today
+                    val box = RoundedCornerShape(10.dp)
+                    Box(
+                        Modifier.padding(horizontal = 2.dp).fillMaxWidth().height(46.dp).clip(box)
+                            .background(if (isRel) Green.copy(alpha = .14f) else Color.Transparent)
+                            .then(
+                                if (isRel) Modifier.border(1.5.dp, Green.copy(alpha = .8f), box)
+                                else if (isToday) Modifier.border(1.dp, cs.outline, box)
+                                else Modifier
+                            )
+                            .then(if (!future) Modifier.bounceClick { vm.toggleRelapse(h.id, iso) } else Modifier),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)
+                        ) {
+                            Text(dowLetters[dt.dayOfWeek.value - 1], fontSize = 10.sp, lineHeight = 12.sp, maxLines = 1, color = cs.onSurfaceVariant)
+                            Text(
+                                dt.dayOfMonth.toString(), fontSize = 14.sp, lineHeight = 16.sp, maxLines = 1,
+                                fontWeight = if (isRel || isToday) FontWeight.Bold else FontWeight.Normal,
+                                color = if (future) cs.onSurfaceVariant.copy(alpha = .5f) else cs.onBackground
+                            )
                         }
-                        repeat(7 - row.size) { Spacer(Modifier.weight(1f)) }
                     }
                 }
             }
-            Text(
-                "Tap a day to log a relapse · tap it again to undo (the start day stays)", fontSize = 11.sp,
-                color = cs.onSurfaceVariant.copy(alpha = .7f), modifier = Modifier.padding(top = 6.dp)
-            )
         }
+        repeat(7 - cells.size) { Spacer(Modifier.weight(1f)) }
     }
 }
 
@@ -515,7 +676,6 @@ fun HabitDialog(initial: Habit?, onDismiss: () -> Unit, onSave: (Habit) -> Unit)
     var name by remember { mutableStateOf(initial?.name ?: "") }
     var period by remember { mutableStateOf(initial?.period ?: "WEEK") }
     var days by remember { mutableStateOf(initial?.days ?: emptyList<Int>()) }
-    // for an existing addiction habit this is its start date, so it can be corrected later
     var startDate by remember {
         mutableStateOf<LocalDate?>(initial?.relapses?.firstOrNull()?.let { runCatching { LocalDate.parse(it) }.getOrNull() })
     }
@@ -583,7 +743,8 @@ fun HabitDialog(initial: Habit?, onDismiss: () -> Unit, onSave: (Habit) -> Unit)
                         Habit(
                             initial?.id ?: System.currentTimeMillis(), name.trim(), if (relapse) "WEEK" else period,
                             if (relapse) emptyList() else days, initial?.done ?: emptyList(),
-                            tag.trim(), if (relapse) "RELAPSE" else "NORMAL", rl, initial?.noteId ?: 0L
+                            tag.trim(), if (relapse) "RELAPSE" else "NORMAL", rl, initial?.noteId ?: 0L,
+                            initial?.pinned ?: false
                         )
                     )
                 }
