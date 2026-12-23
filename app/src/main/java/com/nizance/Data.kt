@@ -624,7 +624,8 @@ class VM(app: Application) : AndroidViewModel(app) {
             uris.mapNotNull { copyVideo(it) }
         }
 
-    private fun copyVideo(uri: Uri): String? = try {
+    private fun copyVideo(uri: Uri): String? {
+        return try {
         val app = getApplication<Application>()
         val cr = app.contentResolver
         val ext = runCatching {
@@ -638,8 +639,9 @@ class VM(app: Application) : AndroidViewModel(app) {
         cr.openInputStream(uri)?.use { ins -> FileOutputStream(f).use { o -> ins.copyTo(o) } } ?: return null
         makeVideoThumb(f)
         f.absolutePath
-    } catch (e: Exception) {
-        null
+        } catch (e: Exception) {
+            null
+        }
     }
 
     private fun makeVideoThumb(f: File) {
